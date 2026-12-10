@@ -4,6 +4,7 @@
   font-family: "Segoe UI", system-ui, sans-serif; font-size: 14px;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }  /* иначе display:flex у .alert/.login перебивает hidden */
 body { margin: 0; background: var(--bg); color: var(--text); }
 header { display: flex; align-items: center; gap: 24px; padding: 12px 20px; border-bottom: 1px solid var(--line); }
 h1 { margin: 0; font-size: 20px; letter-spacing: .5px; }
@@ -82,6 +83,17 @@ table.devices { width: 100%; border-collapse: collapse; }
 .events li { padding: 4px 0; border-bottom: 1px solid #1d252e; color: var(--muted); }
 .events li b { color: var(--text); font-weight: 500; }
 .events li.new b { color: #f0b429; } .events li.error { color: var(--bad); }
+
+/* вход по PIN */
+.login { position: fixed; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 10; }
+.login-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 28px 32px; width: 300px; text-align: center; }
+.login-box h2 { font-size: 20px; text-transform: none; color: var(--text); margin: 6px 0; letter-spacing: 0; }
+.login-box p { color: var(--muted); margin: 0 0 16px; }
+.login-icon { font-size: 34px; }
+.login-box input { width: 100%; font-size: 24px; text-align: center; letter-spacing: 8px; padding: 8px; margin-bottom: 12px; }
+.login-box button { width: 100%; padding: 8px; }
+.login-msg { color: var(--bad); font-size: 13px; min-height: 18px; margin-top: 10px; }
+#logout { margin-left: 8px; }
 
 @media (max-width: 900px) {
   main { grid-template-columns: 1fr; height: auto; }

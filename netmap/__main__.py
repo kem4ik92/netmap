@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 
+from .auth import Auth
 from .collector import Collector
 from .db import DB
 from .routers import make_router
@@ -42,14 +43,24 @@ def main():
         p.exit(2, f"Ошибка настройки: {e}\n"
                   "Скопируйте .env.example в .env и заполните его (см. README.md),\n"
                   "или запустите тестовый режим: python -m netmap --mock\n")
+    pin = os.environ.get("PANEL_PIN", "").strip() or None
+    try:
+        auth = Auth(pin)
+    except ValueError as e:
+        p.exit(2, f"Ошибка настройки: {e}\n")
+    if not auth.enabled and a.host not in ("127.0.0.1", "localhost", "::1"):
+        p.exit(2, f"Панель открыта для сети (--host {a.host}), но PIN-код не задан.\n"
+                  "Впишите в .env строку PANEL_PIN=<4–8 цифр> или запускайте без --host.\n")
+
     # Отдельная база для mock, чтобы тестовые данные не смешались с настоящими
     db = DB(a.db or ROOT / "data" / ("mock.db" if kind == "mock" else "netmap.db"))
     collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)))
     collector.start()
 
-    httpd = serve(App(db, collector), a.host, a.port)
+    httpd = serve(App(db, collector, auth), a.host, a.port)
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
-    logging.info("NetMap: роутер=%s, панель http://%s:%d  (Ctrl+C — выход)", kind, shown, a.port)
+    logging.info("NetMap: роутер=%s, панель http://%s:%d, PIN %s  (Ctrl+C — выход)",
+                 kind, shown, a.port, "включён" if auth.enabled else "не задан")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

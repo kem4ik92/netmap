@@ -6,8 +6,10 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
 
+from .auth import COOKIE, Auth, AuthError
 from .collector import Collector
 from .db import DB
 from .icons import ICONS, guess_icon
@@ -29,9 +31,10 @@ class ApiError(Exception):
 class App:
     """Логика API, отделённая от HTTP — удобно тестировать."""
 
-    def __init__(self, db: DB, collector: Collector):
+    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None):
         self.db = db
         self.collector = collector
+        self.auth = auth or Auth(None)
 
     @property
     def router(self):
@@ -52,7 +55,7 @@ class App:
             d["name"] = d["alias"] or d["hostname"] or d["mac"]
             devices.append(d)
         events = self.db.query("SELECT * FROM events ORDER BY id DESC LIMIT 100")
-        return {"router": self.router.name, "error": self.collector.last_error,
+        return {"router": self.router.name, "error": self.collector.last_error, "auth": self.auth.enabled,
                 "now": time.time(), "devices": devices, "events": events, "icons": ICONS}
 
     def usage(self, mac: str, hours: int) -> list[dict]:
@@ -161,17 +164,51 @@ def make_handler(app: App):
         def log_message(self, fmt, *args):
             log.debug(fmt, *args)
 
-        def _send(self, status: int, body: bytes, ctype: str):
+        def _send(self, status: int, body: bytes, ctype: str, headers: dict | None = None):
             self.send_response(status)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            for k, v in (headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(body)
 
-        def _json(self, status: int, obj):
-            self._send(status, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+        def _json(self, status: int, obj, headers: dict | None = None):
+            self._send(status, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8", headers)
+
+        # ---------- PIN ----------
+        def _token(self) -> str | None:
+            c = SimpleCookie()
+            try:
+                c.load(self.headers.get("Cookie") or "")
+            except Exception:
+                return None
+            return c[COOKIE].value if COOKIE in c else None
+
+        def _need_pin(self) -> bool:
+            """True — запрос не авторизован, ответ 401 уже отправлен."""
+            if app.auth.check(self._token()):
+                return False
+            self._json(401, {"error": "Введите PIN-код", "login": True})
+            return True
+
+        def _login(self, body: dict):
+            ip = self.client_address[0]
+            try:
+                token = app.auth.login(ip, str(body.get("pin", "")))
+            except AuthError as e:
+                app.db.event(time.time(), None, "error", f"Неверный PIN с адреса {ip}")
+                return self._json(e.status, {"error": str(e)})
+            # Без Max-Age/Expires — cookie живёт до закрытия браузера
+            cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
+            self._json(200, {"ok": True}, {"Set-Cookie": cookie})
+
+        def _logout(self):
+            app.auth.logout(self._token())
+            self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
 
         def do_GET(self):
             u = urlparse(self.path)
@@ -181,6 +218,8 @@ def make_handler(app: App):
                     return self._static("index.html")
                 if u.path.startswith("/static/"):
                     return self._static(u.path[len("/static/"):])
+                if u.path.startswith("/api/") and self._need_pin():
+                    return
                 if u.path == "/api/state":
                     return self._json(200, app.state())
                 if u.path == "/api/usage":
@@ -204,6 +243,14 @@ def make_handler(app: App):
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                body = body if isinstance(body, dict) else {}
+                path = urlparse(self.path).path
+                if path == "/api/login":
+                    return self._login(body)
+                if path == "/api/logout":
+                    return self._logout()
+                if self._need_pin():
+                    return
                 routes = {
                     "/api/device": app.update_device,
                     "/api/known_all": lambda b: app.mark_all_known(),
@@ -212,10 +259,10 @@ def make_handler(app: App):
                     "/api/schedules": app.add_schedule,
                     "/api/schedules/delete": app.delete_schedule,
                 }
-                fn = routes.get(urlparse(self.path).path)
+                fn = routes.get(path)
                 if not fn:
                     return self._json(404, {"error": "не найдено"})
-                self._json(200, fn(body if isinstance(body, dict) else {}))
+                self._json(200, fn(body))
             except ApiError as e:
                 self._json(e.status, {"error": str(e)})
             except json.JSONDecodeError:

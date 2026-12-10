@@ -11,7 +11,20 @@
   <h1>NetMap</h1>
   <div id="summary" class="summary"></div>
   <div id="status" class="status"></div>
+  <button id="logout" type="button" hidden>Выйти</button>
 </header>
+
+<div id="login" class="login" hidden>
+  <form id="login-form" class="login-box" autocomplete="off">
+    <div class="login-icon">🔒</div>
+    <h2>NetMap</h2>
+    <p>Введите PIN-код панели</p>
+    <input id="pin" type="password" inputmode="numeric" pattern="\d{4,8}" maxlength="8"
+           autocomplete="current-password" aria-label="PIN-код" required>
+    <button type="submit" class="primary">Войти</button>
+    <div id="login-msg" class="login-msg" role="alert"></div>
+  </form>
+</div>
 
 <div id="alert" class="alert" hidden>
   <span id="alert-text"></span>

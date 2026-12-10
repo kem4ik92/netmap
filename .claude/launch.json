@@ -6,6 +6,12 @@
       "runtimeExecutable": "python",
       "runtimeArgs": ["-m", "netmap", "--mock", "--port", "8080"],
       "port": 8080
+    },
+    {
+      "name": "netmap-mock-pin",
+      "runtimeExecutable": "cmd",
+      "runtimeArgs": ["/c", "set PANEL_PIN=4821&& python -m netmap --mock --port 8081"],
+      "port": 8081
     }
   ]
 }

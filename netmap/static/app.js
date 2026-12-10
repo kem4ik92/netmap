@@ -66,15 +66,57 @@ async function api(path, body) {
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
   const r = await fetch(path, opt);
   const data = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  if (r.status === 401 && data.login && path !== "/api/login") showLogin();
+  if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { status: r.status });
   return data;
 }
 
+// ---------- PIN ----------
+function showLogin() {
+  if (!$("login").hidden) return;
+  state = null;
+  selected = null;
+  // убрать с страницы все данные о сети, а не только закрыть их экраном входа
+  for (const id of ["dev-rows", "events", "map", "summary", "detail"]) $(id).replaceChildren();
+  $("detail").hidden = true;
+  $("alert").hidden = true;
+  $("logout").hidden = true;
+  $("login").hidden = false;
+  $("pin").value = "";
+  $("pin").focus();
+}
+
+$("login-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const btn = ev.submitter || $("login-form").querySelector("button");
+  btn.disabled = true;
+  try {
+    await api("/api/login", { pin: $("pin").value });
+    $("login").hidden = true;
+    $("login-msg").textContent = "";
+    await refresh();
+  } catch (e) {
+    $("login-msg").textContent = e.message;
+    $("pin").select();
+  } finally {
+    btn.disabled = false;
+  }
+});
+
+$("logout").addEventListener("click", async () => {
+  await api("/api/logout", {}).catch(() => {});
+  showLogin();
+  buildDetail();   // selected уже сброшен — карточка закроется
+});
+
 async function refresh() {
+  if (!$("login").hidden) return;   // пока не введён PIN — не опрашиваем
   try {
     state = await api("/api/state");
+    $("logout").hidden = !state.auth;
     render();
   } catch (e) {
+    if (e.status === 401) return;
     $("status").className = "status err";
     $("status").textContent = "Нет связи с программой NetMap";
   }
