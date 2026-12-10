@@ -1,7 +1,9 @@
 """HTTP-сервер: веб-панель и JSON API. Только стандартная библиотека."""
 import json
 import logging
+import os
 import re
+import socket
 import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -379,5 +381,17 @@ def make_handler(app: App):
     return Handler
 
 
+class _Server(ThreadingHTTPServer):
+    # В Windows SO_REUSEADDR (его включает HTTPServer) позволяет второй программе занять тот же порт:
+    # второй NetMap запустился бы молча, а чужая программа могла бы перехватить порт панели.
+    # Поэтому в Windows порт закрепляется монопольно.
+    allow_reuse_address = os.name != "nt"
+
+    def server_bind(self):
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+
 def serve(app: App, host: str, port: int) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(app))
+    return _Server((host, port), make_handler(app))

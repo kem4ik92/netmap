@@ -2,6 +2,7 @@
 import argparse
 import logging
 import os
+import sys
 from pathlib import Path
 
 from .auth import Auth
@@ -30,6 +31,28 @@ def make_pin_saver(pin_in_file: bool):
     return save
 
 
+LOG_FORMAT = "%(asctime)s %(levelname)s %(message)s"
+
+
+def setup_logging(log_file: str | None):
+    """Журнал в консоль или в файл. Без окна (pythonw) консоли нет — тогда нужен файл,
+    иначе ошибки будет некуда записать."""
+    handlers = []
+    if log_file:
+        from logging.handlers import RotatingFileHandler
+        path = Path(log_file)
+        if not path.is_absolute():
+            path = ROOT / path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # 1 МБ × 3 файла — журнал не разрастается, даже если программа работает месяцами
+        handlers.append(RotatingFileHandler(path, maxBytes=1_000_000, backupCount=3, encoding="utf-8"))
+    if sys.stderr is not None:
+        handlers.append(logging.StreamHandler())
+    if not handlers:
+        handlers.append(logging.NullHandler())
+    logging.basicConfig(level=logging.INFO, format=LOG_FORMAT, handlers=handlers, force=True)
+
+
 def main():
     from_file = load_env(ENV_PATH)
     p = argparse.ArgumentParser(prog="netmap", description="Карта домашней сети")
@@ -38,25 +61,33 @@ def main():
                    help="адрес панели; 0.0.0.0 — чтобы открывать с телефона в домашней сети")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("--db", default=None, help="путь к базе (по умолчанию data/netmap.db или data/mock.db)")
+    p.add_argument("--log-file", default=None,
+                   help="писать журнал в файл (для фонового запуска без окна), например data/netmap.log")
     a = p.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    setup_logging(a.log_file)
+
+    def fail(msg: str):
+        """Ошибка настройки: в консоль и в журнал (при запуске без окна консоли нет)."""
+        logging.error(msg.strip().replace("\n", " "))
+        p.exit(2, msg)
+
     kind = "mock" if a.mock else os.environ.get("ROUTER_TYPE", "xiaomi")
     try:
         router = make_router(kind, host=os.environ.get("ROUTER_HOST", "192.168.31.1"),
                              password=os.environ.get("ROUTER_PASSWORD", ""))
     except Exception as e:  # нет пароля, неизвестный тип роутера и т.п.
-        p.exit(2, f"Ошибка настройки: {e}\n"
-                  "Скопируйте .env.example в .env и заполните его (см. README.md),\n"
-                  "или запустите тестовый режим: python -m netmap --mock\n")
+        fail(f"Ошибка настройки: {e}\n"
+             "Скопируйте .env.example в .env и заполните его (см. README.md),\n"
+             "или запустите тестовый режим: python -m netmap --mock\n")
     pin = os.environ.get("PANEL_PIN", "").strip() or None
     try:
         auth = Auth(pin)
     except ValueError as e:
-        p.exit(2, f"Ошибка настройки: {e}\n")
+        fail(f"Ошибка настройки: {e}\n")
     if not auth.enabled and a.host not in ("127.0.0.1", "localhost", "::1"):
-        p.exit(2, f"Панель открыта для сети (--host {a.host}), но PIN-код не задан.\n"
-                  "Впишите в .env строку PANEL_PIN=<4–8 цифр> или запускайте без --host.\n")
+        fail(f"Панель открыта для сети (--host {a.host}), но PIN-код не задан.\n"
+             "Впишите в .env строку PANEL_PIN=<4–8 цифр> или запускайте без --host.\n")
 
     # Отдельная база для mock, чтобы тестовые данные не смешались с настоящими
     db = DB(a.db or ROOT / "data" / ("mock.db" if kind == "mock" else "netmap.db"))
@@ -65,10 +96,15 @@ def main():
         logging.info("База производителей не загружена — чтобы видеть производителя устройств, "
                      "выполните: python -m netmap.oui --update")
     collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)), oui=oui)
-    collector.start()
-
     app = App(db, collector, auth, save_pin=make_pin_saver("PANEL_PIN" in from_file), oui=oui)
-    httpd = serve(app, a.host, a.port)
+    try:
+        httpd = serve(app, a.host, a.port)   # порт занимаем до запуска сбора данных
+    except OSError as e:
+        db.close()
+        fail(f"Не удалось открыть порт {a.port}: {e}\n"
+             "Возможно, NetMap уже запущен (например, автозапуском) — откройте панель в браузере,\n"
+             "или выберите другой порт: --port 8081\n")
+    collector.start()
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
     logging.info("NetMap: роутер=%s, панель http://%s:%d, PIN %s  (Ctrl+C — выход)",
                  kind, shown, a.port, "включён" if auth.enabled else "не задан")
