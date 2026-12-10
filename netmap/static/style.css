@@ -794,7 +794,8 @@ tr.offline .nm { color: var(--muted); }
 .map-hint {
   position: absolute; z-index: 3; top: 72px; left: 50%; transform: translateX(-50%);
   background: var(--text); color: var(--bg); font: var(--t-small); padding: 6px 12px; border-radius: var(--r-pill);
-  box-shadow: var(--shadow-2); white-space: nowrap; pointer-events: none;
+  box-shadow: var(--shadow-2); pointer-events: none;
+  width: max-content; max-width: calc(100% - 32px); text-align: center;   /* на телефоне переносится, а не обрезается */
 }
 .map-empty {
   position: absolute; z-index: 2; left: 50%; bottom: 76px; transform: translateX(-50%);
@@ -899,6 +900,12 @@ tr.offline .nm { color: var(--muted); }
 .node .badge-g.b-new circle { fill: var(--warn); }
 .node .badge-g text { font: 700 12px var(--font); text-anchor: middle; dominant-baseline: central; fill: var(--surface); }
 .node .badge-g.b-block text { font-size: 12px; }
+/* крупные подписи поверх мелкой карты (натуральный размер, см. drawCallouts) */
+.callouts { pointer-events: none; }
+.callout-bg { fill: var(--surface); stroke: var(--border-strong); stroke-width: 1; opacity: .96; }
+.callout.top .callout-bg { stroke: var(--accent); stroke-width: 1.5; }
+.callout-name { fill: var(--text); font: 600 13px var(--font); text-anchor: middle; dominant-baseline: central; }
+.callout-speed { fill: var(--muted); font: 400 12px var(--font); font-variant-numeric: tabular-nums; text-anchor: middle; dominant-baseline: central; }
 #map.zoom-far .node .speed, #map.zoom-far .node .bg-full { display: none; }
 #map.zoom-far .node .bg-name { display: block; }
 #map.zoom-xfar .node .labels { display: none; }

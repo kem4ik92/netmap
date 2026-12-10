@@ -700,7 +700,8 @@ function mapEnsure() {
     svg("circle", { class: "router-circle", r: 44 }),
     svg("text", { class: "router-emoji" }, "📡"),
     svg("text", { class: "router-lbl", y: 64 }, "Роутер"));
-  M.vp = svg("g", { class: "viewport" }, M.gBranch, M.gLinks, M.gHubs, M.gNodes, router);
+  M.gTop = svg("g", { class: "callouts", "aria-hidden": "true" });   // крупные подписи поверх всего
+  M.vp = svg("g", { class: "viewport" }, M.gBranch, M.gLinks, M.gHubs, M.gNodes, router, M.gTop);
   mapSvg.replaceChildren(M.vp);
   applyView();
 }
@@ -889,10 +890,10 @@ function makeNode(mac) {
   n.g.addEventListener("animationend", () => n.g.classList.remove("entering"), { once: true });
   n.g.addEventListener("click", () => { if (!M.dragged) select(mac, n.g); });
   const hl = (on) => { n.hl = on; n.link.classList.toggle("hl", on); };
-  n.g.addEventListener("pointerenter", () => hl(true));
-  n.g.addEventListener("pointerleave", () => hl(document.activeElement === n.g));
-  n.g.addEventListener("focus", () => hl(true));
-  n.g.addEventListener("blur", () => hl(false));
+  n.g.addEventListener("pointerenter", () => { hl(true); n.hover = true; drawCallouts(); });
+  n.g.addEventListener("pointerleave", () => { hl(document.activeElement === n.g); n.hover = false; drawCallouts(); });
+  n.g.addEventListener("focus", () => { hl(true); drawCallouts(); });
+  n.g.addEventListener("blur", () => { hl(false); setTimeout(drawCallouts, 0); });
   M.gLinks.append(n.link, n.flow);
   return n;
 }
@@ -997,6 +998,31 @@ function animatePositions(animate) {
   M.posRaf = requestAnimationFrame(step);
 }
 
+/* Крупные подписи на мелкой карте. Когда масштаб мал и обычные подписи не прочитать (или они скрыты),
+   имя и скорость показываются в натуральный размер у новых, выбранного, наведённого и того,
+   что в фокусе клавиатуры. Наведённый/фокус рисуется последним — поверх остальных. */
+const CALLOUT_K = 0.85;   // ниже этого масштаба имя 13px на экране мельче ~11px
+function drawCallouts() {
+  if (!M.gTop) return;
+  const k = M.view.k;
+  if (k >= CALLOUT_K) { if (M.gTop.firstChild) M.gTop.replaceChildren(); return; }
+  const active = document.activeElement;
+  const rank = (n) => (n.hover || n.g === active ? 3 : n.sel ? 2 : n.isNew ? 1 : 0);
+  const list = [...M.nodes.values()].filter((n) => rank(n) > 0).sort((a, b) => rank(a) - rank(b));
+  const ff = fontFamily();
+  const s = 1 / k;
+  M.gTop.replaceChildren(...list.map((n) => {
+    const name = n.label || "";
+    const speed = n.speedText || "";
+    const w = Math.max(measure(name, `600 13px ${ff}`), measure(speed, `400 12px ${ff}`)) + 16;
+    // под кругом узла (радиус 26 + отступ), в экранных пикселях
+    return svg("g", { class: `callout${rank(n) === 3 ? " top" : ""}`, transform: `translate(${f1(n.x)} ${f1(n.y + 30)}) scale(${s.toFixed(4)})` },
+      svg("rect", { class: "callout-bg", x: f1(-w / 2), y: 0, width: f1(w), height: 38, rx: 8 }),
+      svg("text", { class: "callout-name", y: 13 }, name),
+      svg("text", { class: "callout-speed", y: 29 }, speed));
+  }));
+}
+
 function drawPositions() {
   for (const h of Object.values(M.hubs)) {
     h.g.setAttribute("transform", `translate(${f1(h.x)} ${f1(h.y)})`);
@@ -1012,6 +1038,7 @@ function drawPositions() {
     n.link.setAttribute("d", d);
     n.flow.setAttribute("d", d);
   }
+  drawCallouts();
 }
 
 function updateMapLive(groups) {
@@ -1033,6 +1060,7 @@ function updateMapLive(groups) {
       setText(n.emoji, emojiOf(d));
       const speed = d.online ? `↓ ${fmtRate(d.down_bps)}` : "офлайн";
       setText(n.speed, speed);
+      n.label = d.name; n.speedText = speed; n.sel = sel; n.isNew = !d.known;
       setText(n.title, `${d.name}\n${d.ip}  ${d.mac}`);
       setAttr(n.g, "aria-label", [d.name, CONN[c], speed, d.known ? "" : "новое", d.blocked ? "без интернета" : d.sched_block ? "по расписанию без интернета" : ""].filter(Boolean).join(", "));
       setAttr(n.g, "aria-pressed", String(sel));
@@ -1059,6 +1087,7 @@ function updateMapLive(groups) {
       }
     }
   }
+  drawCallouts();
 }
 
 // ---------- 5.5 масштаб и перемещение ----------
@@ -1074,6 +1103,7 @@ function applyView() {
     try { seen = !!sessionStorage.getItem("netmap-zoomhint"); sessionStorage.setItem("netmap-zoomhint", "1"); } catch (e) { /* ignore */ }
     if (!seen) { $("map-hint").hidden = false; setTimeout(() => { $("map-hint").hidden = true; }, 4000); }
   }
+  drawCallouts();   // крупные подписи держат натуральный размер при любом масштабе
 }
 function fitTarget() {
   const w = M.world;
