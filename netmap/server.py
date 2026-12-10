@@ -13,6 +13,7 @@ from .auth import COOKIE, Auth, AuthError
 from .collector import Collector
 from .db import DB
 from .icons import ICONS, guess_icon
+from .oui import OuiDB, icon_for_vendor, is_random
 
 log = logging.getLogger("netmap.server")
 STATIC = Path(__file__).parent / "static"
@@ -32,16 +33,34 @@ class ApiError(Exception):
 class App:
     """Логика API, отделённая от HTTP — удобно тестировать."""
 
-    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None, save_pin=None):
+    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None, save_pin=None, oui: OuiDB | None = None):
         self.db = db
         self.collector = collector
         self.auth = auth or Auth(None)
+        self.oui = oui   # None — база производителей не используется (тесты)
         # save_pin(new) -> предупреждение или None; по умолчанию новый PIN живёт только в памяти
         self.save_pin = save_pin or (lambda new: "Новый PIN действует до перезапуска программы.")
 
     @property
     def router(self):
         return self.collector.router
+
+    # ---------- сведения об устройстве ----------
+    def _vendor(self, mac: str) -> str | None:
+        return self.oui.vendor(mac) if self.oui else None
+
+    def _icon_auto(self, mac: str, hostname: str | None) -> str:
+        icon = guess_icon(hostname)
+        if icon == "unknown":
+            icon = icon_for_vendor(self._vendor(mac)) or icon
+        return icon
+
+    def _name(self, mac: str, alias: str | None, hostname: str | None) -> str:
+        """Своё имя → имя в сети → «Производитель …44:55» → MAC."""
+        if alias or hostname:
+            return alias or hostname
+        vendor = self._vendor(mac)
+        return f"{vendor} …{mac[-5:]}" if vendor else mac
 
     # ---------- чтение ----------
     def state(self) -> dict:
@@ -54,11 +73,14 @@ class App:
             t = today.get(d["mac"], {})
             d["today_down"] = t.get("d") or 0
             d["today_up"] = t.get("u") or 0
-            d["icon_auto"] = guess_icon(d["hostname"])
-            d["name"] = d["alias"] or d["hostname"] or d["mac"]
+            d["vendor"] = self._vendor(d["mac"])
+            d["random_mac"] = is_random(d["mac"])
+            d["icon_auto"] = self._icon_auto(d["mac"], d["hostname"])
+            d["name"] = self._name(d["mac"], d["alias"], d["hostname"])
             devices.append(d)
         events = self.db.query("SELECT * FROM events ORDER BY id DESC LIMIT 100")
         return {"router": self.router.name, "error": self.collector.last_error, "auth": self.auth.enabled,
+                "oui": bool(self.oui and self.oui.loaded),
                 "now": time.time(), "devices": devices, "events": events, "icons": ICONS}
 
     def usage(self, mac: str, hours: int) -> list[dict]:
@@ -94,8 +116,8 @@ class App:
         for r in rows:
             both = (r["down"] or 0) + (r["up"] or 0)
             devices.append({
-                "mac": r["mac"], "name": r["alias"] or r["hostname"] or r["mac"],
-                "icon": r["icon"] or guess_icon(r["hostname"]),
+                "mac": r["mac"], "name": self._name(r["mac"], r["alias"], r["hostname"]),
+                "icon": r["icon"] or self._icon_auto(r["mac"], r["hostname"]),
                 "down": r["down"] or 0, "up": r["up"] or 0,
                 "share": both / total if total else 0,
             })

@@ -1375,6 +1375,12 @@ $("detail-scrim").addEventListener("click", () => closeDetail());
 
 function device() { return state && state.devices.find((d) => d.mac === selected); }
 
+function vendorText(d) {
+  if (d.random_mac) return "скрыт: устройство использует случайный (личный) MAC — так делают телефоны для защиты приватности";
+  if (d.vendor) return d.vendor;
+  return state.oui ? "неизвестен" : "неизвестен (база производителей не загружена: python -m netmap.oui --update)";
+}
+
 function msg(text, ok) {
   const m = document.querySelector("#detail .msg");
   if (m) { m.className = `msg ${ok ? "ok" : "err"}`; m.textContent = `${ok ? "✓" : "⚠"} ${text}`; }
@@ -1461,6 +1467,7 @@ function buildDetail(opts = {}) {
     el("dl", {},
       el("dt", {}, "IP"), el("dd", { class: "mono" }, d.ip || "—"),
       el("dt", {}, "MAC"), el("dd", { class: "mono" }, d.mac),
+      el("dt", {}, "Производитель"), el("dd", {}, vendorText(d)),
       el("dt", {}, "Имя в сети"), el("dd", {}, d.hostname || "—"),
       el("dt", {}, "Впервые"), el("dd", {}, fmtTime(d.first_seen)),
       el("dt", {}, "Последний раз"), el("dd", {}, fmtTime(d.last_seen))));

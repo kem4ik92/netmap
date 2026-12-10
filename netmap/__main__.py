@@ -8,6 +8,7 @@ from .auth import Auth
 from .collector import Collector
 from .db import DB
 from .envfile import load_env, set_env_value
+from .oui import OuiDB
 from .routers import make_router
 from .server import App, serve
 
@@ -59,10 +60,14 @@ def main():
 
     # Отдельная база для mock, чтобы тестовые данные не смешались с настоящими
     db = DB(a.db or ROOT / "data" / ("mock.db" if kind == "mock" else "netmap.db"))
-    collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)))
+    oui = OuiDB()   # data/oui.csv, если пользователь скачал базу (python -m netmap.oui --update)
+    if not oui.loaded:
+        logging.info("База производителей не загружена — чтобы видеть производителя устройств, "
+                     "выполните: python -m netmap.oui --update")
+    collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)), oui=oui)
     collector.start()
 
-    app = App(db, collector, auth, save_pin=make_pin_saver("PANEL_PIN" in from_file))
+    app = App(db, collector, auth, save_pin=make_pin_saver("PANEL_PIN" in from_file), oui=oui)
     httpd = serve(app, a.host, a.port)
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
     logging.info("NetMap: роутер=%s, панель http://%s:%d, PIN %s  (Ctrl+C — выход)",

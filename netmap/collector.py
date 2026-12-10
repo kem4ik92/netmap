@@ -5,6 +5,7 @@ import time
 from datetime import datetime
 
 from .db import DB
+from .oui import is_random
 from .retention import cleanup
 from .routers import Router
 
@@ -13,10 +14,11 @@ CLEANUP_EVERY = 6 * 3600   # секунд между чистками истор
 
 
 class Collector:
-    def __init__(self, db: DB, router: Router, interval: float = 5.0):
+    def __init__(self, db: DB, router: Router, interval: float = 5.0, oui=None):
         self.db = db
         self.router = router
         self.interval = interval
+        self.oui = oui   # OuiDB или None — для подписи производителя в событии «новое устройство»
         self._last_poll: float | None = None
         self._stop = threading.Event()
         self._last_cleanup = 0.0
@@ -76,7 +78,9 @@ class Collector:
                     "INSERT INTO devices (mac, ip, hostname, conn, first_seen, last_seen, online, down_bps, up_bps)"
                     " VALUES (?,?,?,?,?,?,1,?,?)",
                     (d.mac, d.ip, d.hostname, d.conn, now, now, d.down_bps, d.up_bps))
-                self.db.event(now, d.mac, "new", f"Новое устройство: {d.hostname or d.mac} ({d.ip})")
+                vendor = self.oui.vendor(d.mac) if self.oui else None
+                extra = ", случайный MAC" if is_random(d.mac) else (f", {vendor}" if vendor else "")
+                self.db.event(now, d.mac, "new", f"Новое устройство: {d.hostname or d.mac} ({d.ip}{extra})")
             else:
                 if not row["online"]:
                     self.db.event(now, d.mac, "online", "в сети")
