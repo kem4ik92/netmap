@@ -1,6 +1,6 @@
 "use strict";
-// Все строки из сети (имена устройств) вставляются ТОЛЬКО как текст (textContent),
-// никогда через innerHTML.
+// Все строки из сети (имена устройств, события, ошибки) вставляются ТОЛЬКО как текст
+// (textContent / текстовые узлы), никогда через innerHTML.
 
 const EMOJI = {
   pc: "🖥️", laptop: "💻", phone: "📱", tablet: "📲", tv: "📺", speaker: "🔊", console: "🎮",
@@ -11,15 +11,26 @@ const ICON_NAMES = {
   speaker: "Колонка", console: "Приставка", nas: "Хранилище", camera: "Камера", vacuum: "Пылесос",
   lamp: "Лампа", iot: "Умное устройство", printer: "Принтер", unknown: "Неизвестно",
 };
+const BRANCHES = ["lan", "wifi24", "wifi5"];                 // порядок по часовой стрелке
 const CONN = { lan: "Кабель", wifi24: "Wi‑Fi 2.4", wifi5: "Wi‑Fi 5" };
-const CONN_COLOR = { lan: "var(--lan)", wifi24: "var(--w24)", wifi5: "var(--w5)" };
-const HUB_ANGLE = { lan: 180, wifi24: -60, wifi5: 60 };   // градусы, 0 = вправо
+const CONN_FULL = { lan: "Кабель", wifi24: "Wi‑Fi 2.4 ГГц", wifi5: "Wi‑Fi 5 ГГц" };
+const CONN_SHORT = { lan: "🔌 Кабель", wifi24: "📶 2.4", wifi5: "📶 5" };
 const DAYS = ["Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс"];
+const DAYS_FULL = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"];
 
 let state = null;
 let selected = null;        // MAC выбранного устройства
 let chartHours = 24;
 const $ = (id) => document.getElementById(id);
+const connOf = (d) => (BRANCHES.includes(d.conn) ? d.conn : "lan");
+const iconOf = (d) => d.icon || d.icon_auto || "unknown";
+const emojiOf = (d) => EMOJI[iconOf(d)] || EMOJI.unknown;
+
+const mqDesktop = matchMedia("(min-width: 1200px)");
+const mqPhone = matchMedia("(max-width: 767.98px)");
+const mqReduce = matchMedia("(prefers-reduced-motion: reduce)");
+const reduceMotion = () => mqReduce.matches;
+const onMq = (mq, fn) => (mq.addEventListener ? mq.addEventListener("change", fn) : mq.addListener(fn));
 
 // ---------- DOM-помощники ----------
 function el(tag, attrs = {}, ...children) {
@@ -41,24 +52,82 @@ function svg(tag, attrs = {}, ...children) {
   for (const c of children.flat()) if (c != null) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
 }
+function setText(node, text) { if (node.textContent !== text) node.textContent = text; }
+function setAttr(node, name, value) { if (node.getAttribute(name) !== value) node.setAttribute(name, value); }
+function spinner() {
+  return el("span", { class: "spin", "aria-hidden": "true" },
+    svg("svg", { class: "spin-svg", viewBox: "0 0 24 24" },
+      svg("circle", { cx: 12, cy: 12, r: 9, fill: "none", stroke: "currentColor", "stroke-width": 3, opacity: 0.25 }),
+      svg("path", { d: "M21 12a9 9 0 0 0-9-9", fill: "none", stroke: "currentColor", "stroke-width": 3, "stroke-linecap": "round" })));
+}
+function iconX() {
+  return svg("svg", { viewBox: "0 0 24 24", width: 20, height: 20, fill: "none", stroke: "currentColor", "stroke-width": 2, "stroke-linecap": "round", "aria-hidden": "true" },
+    svg("path", { d: "M6 6l12 12M18 6L6 18" }));
+}
+function btn(text, variant, onClick, opt = {}) {
+  return el("button", {
+    type: "button", class: `btn btn-${variant}${opt.size ? ` btn-${opt.size}` : ""}${opt.cls ? ` ${opt.cls}` : ""}`,
+    "data-k": opt.k, "aria-label": opt.label, onclick: (ev) => onClick(ev.currentTarget),
+  }, text);
+}
+function setBusy(b, on) {
+  if (!b) return;
+  b.disabled = on;
+  b.classList.toggle("busy", on);
+  if (on) b.prepend(spinner()); else for (const s of b.querySelectorAll(".spin")) s.remove();
+  if (on) b.setAttribute("aria-busy", "true"); else b.removeAttribute("aria-busy");
+}
+function focusables(root) {
+  return [...root.querySelectorAll("a[href], button, input, select, textarea, summary, [tabindex]")]
+    .filter((e) => !e.disabled && e.tabIndex >= 0 && e.getClientRects().length > 0);
+}
+function trapTab(container, ev) {
+  const f = focusables(container);
+  if (!f.length) { ev.preventDefault(); return; }
+  const first = f[0], last = f[f.length - 1], a = document.activeElement;
+  // фокус на самом контейнере (клик по пустому месту) — не выпускать наружу
+  if (a === container) { ev.preventDefault(); (ev.shiftKey ? last : first).focus(); }
+  else if (!container.contains(a)) { ev.preventDefault(); first.focus(); }
+  else if (ev.shiftKey && a === first) { ev.preventDefault(); last.focus(); }
+  else if (!ev.shiftKey && a === last) { ev.preventDefault(); first.focus(); }
+}
+function focusSafe(e) { if (e && e.isConnected && typeof e.focus === "function") { e.focus({ preventScroll: false }); return document.activeElement === e; } return false; }
 
 // ---------- форматирование ----------
+const comma = (s) => String(s).replace(".", ",");
 function fmtRate(bytesPerSec) {
   const bits = (bytesPerSec || 0) * 8;
   if (bits < 1e3) return `${bits.toFixed(0)} бит/с`;
   if (bits < 1e6) return `${(bits / 1e3).toFixed(0)} Кбит/с`;
-  return `${(bits / 1e6).toFixed(1)} Мбит/с`;
+  return `${comma((bits / 1e6).toFixed(1))} Мбит/с`;
 }
 function fmtBytes(b) {
   b = b || 0;
   if (b < 1024 ** 2) return `${(b / 1024).toFixed(0)} КБ`;
-  if (b < 1024 ** 3) return `${(b / 1024 ** 2).toFixed(1)} МБ`;
-  return `${(b / 1024 ** 3).toFixed(2)} ГБ`;
+  if (b < 1024 ** 3) return `${comma((b / 1024 ** 2).toFixed(1))} МБ`;
+  return `${comma((b / 1024 ** 3).toFixed(2))} ГБ`;
 }
 function fmtTime(ts) {
   return new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
-const iconOf = (d) => d.icon || d.icon_auto || "unknown";
+const fmtHM = (ms) => new Date(ms).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
+const mbitStr = (kbps) => comma(String(Math.round(kbps / 100) / 10));
+function fmtDays(s) {
+  const idx = [...new Set([...String(s)].map(Number).filter((i) => i >= 0 && i < 7))].sort((a, b) => a - b);
+  if (idx.length === 7) return "Каждый день";
+  const parts = [];
+  for (let i = 0; i < idx.length;) {
+    let j = i;
+    while (j + 1 < idx.length && idx[j + 1] === idx[j] + 1) j++;
+    if (j - i >= 2) parts.push(`${DAYS[idx[i]]}–${DAYS[idx[j]]}`);
+    else for (let k = i; k <= j; k++) parts.push(DAYS[idx[k]]);
+    i = j + 1;
+  }
+  return parts.join(", ") || "—";
+}
+function connTag(conn, full) {
+  return el("span", { class: `tag c-${conn}` }, full ? `${conn === "lan" ? "🔌" : "📶"} ${CONN_FULL[conn]}` : CONN_SHORT[conn]);
+}
 
 // ---------- API ----------
 async function api(path, body) {
@@ -71,77 +140,231 @@ async function api(path, body) {
   return data;
 }
 
+// ---------- тосты ----------
+function toast(text, kind = "ok") {
+  const box = $("toasts");
+  const t = el("div", { class: `toast toast-${kind}` }, `${kind === "err" ? "⚠" : "✓"} ${text}`);
+  box.append(t);
+  while (box.children.length > 3) box.firstChild.remove();
+  setTimeout(() => {
+    t.classList.add("out");
+    setTimeout(() => t.remove(), reduceMotion() ? 0 : 220);
+  }, 3000);
+}
+
+// ---------- тема ----------
+function themeChoice() {
+  try { const t = localStorage.getItem("netmap-theme"); return t === "light" || t === "dark" ? t : "auto"; }
+  catch (e) { return "auto"; }
+}
+function applyTheme(choice) {
+  try { localStorage.setItem("netmap-theme", choice); } catch (e) { /* ignore */ }
+  if (choice === "light" || choice === "dark") document.documentElement.setAttribute("data-theme", choice);
+  else document.documentElement.removeAttribute("data-theme");
+  syncThemeControls();
+}
+function syncThemeControls() {
+  const c = themeChoice();
+  for (const b of document.querySelectorAll("[data-theme-choice]")) {
+    const on = b.dataset.themeChoice === c;
+    b.setAttribute("aria-checked", String(on));
+    if (b.getAttribute("role") === "radio") b.tabIndex = on ? 0 : -1;
+  }
+}
+// радиогруппа: стрелки двигают выбор (roving tabindex)
+function initRadioGroup(group, onPick) {
+  const radios = () => [...group.querySelectorAll('[role="radio"]')];
+  group.addEventListener("click", (ev) => {
+    const b = ev.target.closest('[role="radio"]');
+    if (b && group.contains(b)) onPick(b);
+  });
+  group.addEventListener("keydown", (ev) => {
+    const list = radios();
+    const i = list.indexOf(document.activeElement);
+    if (i < 0) return;
+    let j = null;
+    if (ev.key === "ArrowRight" || ev.key === "ArrowDown") j = (i + 1) % list.length;
+    else if (ev.key === "ArrowLeft" || ev.key === "ArrowUp") j = (i - 1 + list.length) % list.length;
+    else if (ev.key === "Home") j = 0;
+    else if (ev.key === "End") j = list.length - 1;
+    if (j === null) return;
+    ev.preventDefault();
+    list[j].focus();
+    onPick(list[j]);
+  });
+}
+function setRadio(group, attr, value) {
+  for (const b of group.querySelectorAll('[role="radio"]')) {
+    const on = b.dataset[attr] === value;
+    b.setAttribute("aria-checked", String(on));
+    b.tabIndex = on ? 0 : -1;
+  }
+}
+initRadioGroup(document.querySelector(".theme-seg"), (b) => applyTheme(b.dataset.themeChoice));
+syncThemeControls();
+
+// ---------- меню «⋯» (телефон) ----------
+const menuBtn = $("menu-btn"), menu = $("menu");
+const menuItems = () => [...menu.querySelectorAll('[role^="menuitem"]')].filter((b) => !b.hidden);
+function openMenu() {
+  menu.hidden = false;
+  menuBtn.setAttribute("aria-expanded", "true");
+  const items = menuItems();
+  (items.find((b) => b.getAttribute("aria-checked") === "true") || items[0]).focus();
+}
+function closeMenu(focusBtn) {
+  if (menu.hidden) return;
+  menu.hidden = true;
+  menuBtn.setAttribute("aria-expanded", "false");
+  if (focusBtn) menuBtn.focus();
+}
+menuBtn.addEventListener("click", () => (menu.hidden ? openMenu() : closeMenu(true)));
+menu.addEventListener("keydown", (ev) => {
+  const items = menuItems();
+  const i = items.indexOf(document.activeElement);
+  let j = null;
+  if (ev.key === "ArrowDown") j = (i + 1) % items.length;
+  else if (ev.key === "ArrowUp") j = (i - 1 + items.length) % items.length;
+  else if (ev.key === "Home") j = 0;
+  else if (ev.key === "End") j = items.length - 1;
+  else if (ev.key === "Tab") { closeMenu(false); return; }
+  if (j !== null) { ev.preventDefault(); items[j].focus(); }
+});
+menu.addEventListener("click", (ev) => {
+  const b = ev.target.closest("button");
+  if (!b) return;
+  if (b.dataset.themeChoice) { applyTheme(b.dataset.themeChoice); closeMenu(true); }
+  else if (b.id === "menu-pin") { closeMenu(false); openPinChange(menuBtn); }
+  else if (b.id === "menu-logout") { closeMenu(false); $("logout").click(); }
+});
+document.addEventListener("pointerdown", (ev) => {
+  if (!menu.hidden && !ev.target.closest(".menu-wrap")) closeMenu(false);
+});
+function syncAuthButtons(auth) {
+  for (const id of ["logout", "pin-open", "menu-pin", "menu-logout"]) $(id).hidden = !auth;
+}
+
+// сводка: в шапке (≥768) или во второй строке (телефон)
+function placeSummary() {
+  const s = $("summary");
+  if (mqPhone.matches) { if (s.parentNode !== $("summary-row")) $("summary-row").append(s); }
+  else if (s.parentNode !== document.querySelector(".topbar")) document.querySelector(".topbar").insertBefore(s, $("status"));
+}
+placeSummary();
+
 // ---------- PIN ----------
+function setFormMsg(m, kind, text) {
+  m.className = `form-msg ${kind}`;
+  m.textContent = text ? `${kind === "ok" ? "✓" : kind === "warn" ? "ⓘ" : "⚠"} ${text}` : "";
+}
+function shake(inp) {
+  inp.classList.add("invalid");
+  inp.classList.remove("shake");
+  void inp.getBoundingClientRect();
+  inp.classList.add("shake");
+}
+for (const id of ["pin", "pin-cur", "pin-new", "pin-new2"]) {
+  $(id).addEventListener("input", (ev) => ev.target.classList.remove("invalid"));
+  $(id).addEventListener("animationend", (ev) => ev.target.classList.remove("shake"));
+}
+
 function showLogin() {
   if (!$("login").hidden) return;
   state = null;
   selected = null;
   // убрать с страницы все данные о сети, а не только закрыть их экраном входа
-  for (const id of ["dev-rows", "events", "map", "summary", "detail", "month-rows", "month-sel", "month-total", "month-note"]) $(id).replaceChildren();
+  for (const id of ["dev-rows", "events", "map", "summary", "detail", "month-rows", "month-sel", "month-total", "month-note", "alert-text"]) $(id).replaceChildren();
   monthLoadedAt = 0;
+  mapReset();
+  sumEls = null;
+  alertSig = ""; evSig = "";
   $("detail").hidden = true;
+  $("detail-scrim").hidden = true;
   $("alert").hidden = true;
-  $("logout").hidden = true;
-  $("pin-open").hidden = true;
-  $("pin-change").hidden = true;
+  $("conn-banner").hidden = true;
+  $("main").classList.remove("stale");
+  $("map-updated").hidden = true;
+  $("map-empty").hidden = true;
+  $("dev-empty").hidden = true;
+  $("month-empty").hidden = true;
+  setStatus("wait", "Требуется вход", "Вход");
+  syncAuthButtons(false);
+  closeMenu(false);
+  setMapFull(false);
+  closePinChange(false);   // и очистить набранные PIN
   $("login").hidden = false;
+  document.body.classList.remove("lock");
   $("pin").value = "";
   $("pin").focus();
 }
 
 $("login-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
-  const btn = ev.submitter || $("login-form").querySelector("button");
-  btn.disabled = true;
+  const b = ev.submitter || $("login-form").querySelector("button");
+  setBusy(b, true);
   try {
     await api("/api/login", { pin: $("pin").value });
     $("login").hidden = true;
-    $("login-msg").textContent = "";
-    await refresh();
+    setFormMsg($("login-msg"), "err", "");
+    $("pin").classList.remove("invalid");
+    await refresh(true);
+    mapSvg.focus({ preventScroll: true });   // фокус не должен остаться на скрытой форме входа
   } catch (e) {
-    $("login-msg").textContent = e.message;
+    setFormMsg($("login-msg"), "err", e.message);
+    shake($("pin"));
     $("pin").select();
   } finally {
-    btn.disabled = false;
+    setBusy(b, false);
   }
 });
 
 // смена PIN
-function closePinChange() {
-  $("pin-change").hidden = true;
-  $("pin-form").reset();
-  $("pin-msg").textContent = "";
-  $("pin-save").hidden = false;
-  $("pin-cancel").textContent = "Отмена";
-}
-$("pin-open").addEventListener("click", () => {
-  closePinChange();
+let pinOpener = null;
+function openPinChange(opener) {
+  closePinChange(false);
+  pinOpener = opener || document.activeElement;
   $("pin-change").hidden = false;
   $("pin-cur").focus();
-});
-$("pin-cancel").addEventListener("click", closePinChange);
+}
+function closePinChange(restore = true) {
+  const wasOpen = !$("pin-change").hidden;
+  $("pin-change").hidden = true;
+  $("pin-form").reset();
+  setFormMsg($("pin-msg"), "err", "");
+  for (const id of ["pin-cur", "pin-new", "pin-new2"]) $(id).classList.remove("invalid");
+  $("pin-save").hidden = false;
+  $("pin-cancel").textContent = "Отмена";
+  if (restore && wasOpen) {
+    if (!focusSafe(pinOpener) && mqPhone.matches) menuBtn.focus();
+    pinOpener = null;
+  }
+}
+$("pin-open").addEventListener("click", (ev) => openPinChange(ev.currentTarget));
+$("pin-cancel").addEventListener("click", () => closePinChange());
+$("pin-change").addEventListener("mousedown", (ev) => { if (ev.target === $("pin-change")) closePinChange(); });
 $("pin-form").addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const msg = $("pin-msg");
   if ($("pin-new").value !== $("pin-new2").value) {
-    msg.className = "login-msg"; msg.textContent = "Новый PIN не совпадает с повтором";
+    setFormMsg(msg, "err", "Новый PIN не совпадает с повтором");
+    shake($("pin-new2"));
     $("pin-new2").select();
     return;
   }
-  $("pin-save").disabled = true;
+  setBusy($("pin-save"), true);
   try {
     const r = await api("/api/pin", { current: $("pin-cur").value, new: $("pin-new").value });
-    msg.className = `login-msg ${r.warning ? "warn" : "ok"}`;
-    msg.textContent = r.warning ? `PIN изменён. ${r.warning}` : "PIN изменён и сохранён.";
+    setFormMsg(msg, r.warning ? "warn" : "ok", r.warning ? `PIN изменён. ${r.warning}` : "PIN изменён и сохранён.");
     $("pin-save").hidden = true;
     $("pin-cancel").textContent = "Готово";
     for (const id of ["pin-cur", "pin-new", "pin-new2"]) $(id).value = "";
+    $("pin-cancel").focus();
   } catch (e) {
-    msg.className = "login-msg";
-    msg.textContent = e.message;
+    setFormMsg(msg, "err", e.message);
+    if (e.status === 403) shake($("pin-cur"));
     $("pin-cur").select();
   } finally {
-    $("pin-save").disabled = false;
+    setBusy($("pin-save"), false);
   }
 });
 
@@ -151,119 +374,212 @@ $("logout").addEventListener("click", async () => {
   buildDetail();   // selected уже сброшен — карточка закроется
 });
 
-async function refresh() {
+// ---------- опрос ----------
+let lastOkAt = 0;
+let polling = false;
+async function refresh(force) {
   if (!$("login").hidden) return;   // пока не введён PIN — не опрашиваем
+  if (polling && !force) return;
+  polling = true;
   try {
-    state = await api("/api/state");
-    $("logout").hidden = !state.auth;
-    $("pin-open").hidden = !state.auth;
+    const s = await api("/api/state");
+    if (!$("login").hidden) return;  // пока ждали ответ, сессия закончилась
+    state = s;
+    lastOkAt = Date.now();
+    setConnLost(false);
+    syncAuthButtons(state.auth);
     render();
     if (Date.now() - monthLoadedAt > 15000) loadMonth();   // итог за месяц меняется медленно
+    return true;
   } catch (e) {
     if (e.status === 401) return;
-    $("status").className = "status err";
-    $("status").textContent = "Нет связи с программой NetMap";
+    setConnLost(true);
+    return false;
+  } finally {
+    polling = false;
   }
+}
+
+function setConnLost(lost) {
+  $("conn-banner").hidden = !lost;
+  $("main").classList.toggle("stale", lost && lastOkAt > 0);
+  const upd = $("map-updated");
+  if (lost && lastOkAt) { upd.hidden = false; setText(upd, `обновлено в ${fmtHM(lastOkAt)}`); }
+  else upd.hidden = true;
+  if (lost) setStatus("lost", "Нет связи с NetMap", "Нет связи");
 }
 
 // ---------- отрисовка ----------
 function render() {
+  if (!state) return;
+  renderSummary();
+  renderStatus();
+  renderAlert();
+  renderMap();
+  renderTable();
+  syncMonthSelected();
+  renderEvents();
+  if (selected && !device()) closeDetail(false);
+  updateDetailLive();
+  document.body.classList.remove("is-loading");
+}
+
+let sumEls = null;
+function renderSummary() {
+  const box = $("summary");
+  if (!sumEls || !box.contains(sumEls.chip)) {
+    sumEls = { on: el("b"), total: el("span", { class: "num" }), down: el("b"), up: el("b"), both: el("b") };
+    sumEls.chip = el("span", { class: "chip chip-online" }, el("span", { class: "dot", "aria-hidden": "true" }),
+      el("span", {}, "В сети ", sumEls.on, " из ", sumEls.total));
+    box.replaceChildren(sumEls.chip,
+      el("span", { class: "chip chip-down" }, el("span", { "aria-hidden": "true" }, "↓"), el("span", { class: "sr-only" }, "Загрузка"), sumEls.down),
+      el("span", { class: "chip chip-up" }, el("span", { "aria-hidden": "true" }, "↑"), el("span", { class: "sr-only" }, "Отдача"), sumEls.up),
+      el("span", { class: "chip chip-both" }, sumEls.both));
+  }
   const online = state.devices.filter((d) => d.online);
   const down = online.reduce((s, d) => s + d.down_bps, 0);
   const up = online.reduce((s, d) => s + d.up_bps, 0);
-  $("summary").replaceChildren(
-    el("span", {}, "В сети: ", el("b", {}, online.length), ` из ${state.devices.length}   ·   `),
-    el("span", {}, "↓ ", el("b", {}, fmtRate(down)), "   ↑ ", el("b", {}, fmtRate(up))),
-  );
-  const st = $("status");
-  if (state.error) { st.className = "status err"; st.textContent = `Роутер (${state.router}): ${state.error}`; }
-  else { st.className = "status ok"; st.textContent = state.router === "mock" ? "Тестовый режим (фейковый роутер)" : `Роутер: ${state.router}`; }
-
-  const fresh = state.devices.filter((d) => !d.known);
-  $("alert").hidden = fresh.length === 0;
-  $("alert-text").textContent = fresh.length
-    ? `⚠ Незнакомые устройства (${fresh.length}): ${fresh.map((d) => d.name).join(", ")}. Проверьте, что это ваши.`
-    : "";
-
-  renderMap();
-  renderTable();
-  renderEvents();
-  updateDetailLive();
+  setText(sumEls.on, String(online.length));
+  setText(sumEls.total, String(state.devices.length));
+  setText(sumEls.down, fmtRate(down));
+  setText(sumEls.up, fmtRate(up));
+  setText(sumEls.both, `↓ ${fmtRate(down)} · ↑ ${fmtRate(up)}`);
 }
 
-function renderMap() {
-  const map = $("map");
-  const showOff = $("show-offline").checked;
-  const devs = state.devices.filter((d) => d.online || showOff);
-  const g = svg("g");
+function setStatus(kind, full, short) {
+  const st = $("status");
+  const sig = `${kind}|${full}`;
+  if (st.dataset.sig === sig) return;
+  st.dataset.sig = sig;
+  st.className = `chip status st-${kind}`;
+  st.title = full;
+  st.setAttribute("aria-label", full);
+  st.replaceChildren(...[   // replaceChildren превратил бы null в текст «null»
+    el("span", { class: "dot", "aria-hidden": "true" }),
+    kind === "err" || kind === "lost" ? el("span", { class: "st-icon", "aria-hidden": "true" }, "⚠") : null,
+    el("span", { class: "st-full" }, full),
+    el("span", { class: "st-short" }, short),
+    kind === "lost" ? spinner() : null].filter(Boolean));
+}
+function renderStatus() {
+  if (state.error) setStatus("err", `Роутер (${state.router}): ${state.error}`, "Ошибка");
+  else if (state.router === "mock") setStatus("mock", "Тестовый режим", "Роутер");
+  else setStatus("ok", `Роутер: ${state.router}`, "Роутер");
+}
 
-  // роутер и хабы
-  const hubs = {};
-  for (const [conn, ang] of Object.entries(HUB_ANGLE)) {
-    const a = (ang * Math.PI) / 180;
-    hubs[conn] = { x: Math.cos(a) * 170, y: Math.sin(a) * 170, a };
-    g.append(svg("line", { x1: 0, y1: 0, x2: hubs[conn].x, y2: hubs[conn].y, stroke: CONN_COLOR[conn], "stroke-width": 4, opacity: 0.6 }));
-  }
+let alertSig = "";
+function renderAlert() {
+  const fresh = state.devices.filter((d) => !d.known);
+  $("alert").hidden = fresh.length === 0;
+  const sig = fresh.map((d) => `${d.mac}\u0001${d.name}`).join("\u0002");
+  if (sig === alertSig) return;
+  alertSig = sig;
+  const box = $("alert-text");
+  if (!fresh.length) { box.replaceChildren(); return; }
+  const parts = [el("strong", {}, `Незнакомые устройства (${fresh.length}):`), " "];
+  fresh.forEach((d, i) => {
+    if (i) parts.push(", ");
+    const b = el("button", { type: "button", class: "btn-link", "data-mac": d.mac, title: `Открыть: ${d.name}` }, d.name);
+    b.addEventListener("click", () => select(b.dataset.mac, b, { open: true }));   // ссылка «открыть», не переключатель
+    parts.push(b);
+  });
+  parts.push(". Проверьте, что это ваши.");
+  box.replaceChildren(...parts);
+}
 
-  for (const [conn, hub] of Object.entries(hubs)) {
-    const list = devs.filter((d) => d.conn === conn);
-    const n = list.length;
-    const spread = Math.min(160, 40 * Math.max(n - 1, 0)) * (Math.PI / 180);
-    list.forEach((d, i) => {
-      const a = hub.a + (n > 1 ? -spread / 2 + (spread * i) / (n - 1) : 0);
-      const r = n > 5 ? (i % 2 ? 210 : 130) : 155;
-      const x = hub.x + Math.cos(a) * r, y = hub.y + Math.sin(a) * r;
-      const kb = d.down_bps / 1024;
-      const width = 1.5 + Math.log10(1 + kb) * 1.6;
-      g.append(svg("line", {
-        x1: hub.x, y1: hub.y, x2: x, y2: y, stroke: CONN_COLOR[conn], "stroke-width": width,
-        class: `link${d.online && kb > 5 && !(d.blocked || d.sched_block) ? " active" : ""}`,
-      }));
-      const cls = ["node", d.online ? "" : "offline", d.mac === selected ? "selected" : "",
-        d.known ? "" : "new", d.blocked || d.sched_block ? "blocked" : ""].join(" ");
-      const node = svg("g", { class: cls, transform: `translate(${x.toFixed(1)},${y.toFixed(1)})`, onclick: () => select(d.mac) },
-        svg("title", {}, `${d.name}\n${d.ip}  ${d.mac}`),
-        svg("circle", { r: 24, stroke: CONN_COLOR[conn] }),
-        svg("text", { class: "emoji" }, d.blocked || d.sched_block ? "⛔" : EMOJI[iconOf(d)]),
-        svg("text", { class: "label", y: 40 }, d.name.length > 18 ? d.name.slice(0, 17) + "…" : d.name),
-        svg("text", { class: "speed", y: 54 }, d.online ? `↓ ${fmtRate(d.down_bps)}` : "офлайн"),
-      );
-      g.append(node);
-    });
+// ---------- таблицы (строки по ключу MAC: фокус и выбор переживают опрос) ----------
+function syncRows(tbody, items, fill) {
+  const existing = new Map();
+  for (const tr of [...tbody.children]) {
+    if (tr.dataset.mac && !existing.has(tr.dataset.mac)) existing.set(tr.dataset.mac, tr); else tr.remove();
   }
+  const active = document.activeElement;
+  const hadFocus = active && tbody.contains(active) ? active : null;
+  const keep = new Set();
+  items.forEach((d, i) => {
+    let tr = existing.get(d.mac);
+    if (!tr || keep.has(tr)) {
+      tr = el("tr", { tabindex: 0 });
+      tr.dataset.mac = d.mac;
+      tr.addEventListener("click", () => select(tr.dataset.mac, tr));
+      tr.addEventListener("keydown", (ev) => {
+        if ((ev.key === "Enter" || ev.key === " ") && ev.target === tr) { ev.preventDefault(); select(tr.dataset.mac, tr); }
+      });
+    }
+    fill(tr, d);
+    keep.add(tr);
+    const at = tbody.children[i];
+    if (at !== tr) tbody.insertBefore(tr, at || null);
+  });
+  for (const tr of existing.values()) if (!keep.has(tr)) tr.remove();
+  if (hadFocus && hadFocus.isConnected && document.activeElement !== hadFocus) hadFocus.focus({ preventScroll: true });
+}
 
-  for (const [conn, hub] of Object.entries(hubs)) {
-    g.append(svg("g", { class: "hub", transform: `translate(${hub.x},${hub.y})` },
-      svg("circle", { r: 30, stroke: CONN_COLOR[conn] }),
-      svg("text", {}, CONN[conn])));
+function fillDevRow(tr, d) {
+  const conn = connOf(d);
+  const blk = !!(d.blocked || d.sched_block);
+  const sel = d.mac === selected;
+  tr.className = `${d.online ? "" : "offline"}${sel ? " selected" : ""}`.trim();
+  tr.setAttribute("aria-selected", String(sel));
+  tr.title = `${d.name} — ${d.ip}`;
+  const badges = [];
+  if (!d.known) badges.push(el("span", { class: "badge badge-new" }, "новое"));
+  if (d.blocked) badges.push(el("span", { class: "badge badge-danger" }, "⛔ без интернета"));
+  else if (d.sched_block) badges.push(el("span", { class: "badge badge-danger" }, "⏰ по расписанию"));
+  if (d.limit_down || d.limit_up) {
+    badges.push(el("span", { class: "badge badge-info" },
+      d.limit_down ? `⏬ ${mbitStr(d.limit_down)} Мбит/с` : `⏫ ${mbitStr(d.limit_up)} Мбит/с`));
   }
-  g.append(svg("g", { class: "router" },
-    svg("circle", { r: 40 }),
-    svg("text", { class: "emoji", "text-anchor": "middle", "dominant-baseline": "central", "font-size": 28 }, "📡"),
-    svg("text", { y: 58, fill: "var(--muted)", "font-size": 12, "text-anchor": "middle" }, "Роутер")));
-  map.replaceChildren(g);
+  if (!d.online) badges.push(el("span", { class: "badge badge-off" }, "офлайн"));
+  tr.replaceChildren(
+    el("td", { class: "c-icon" }, el("span", { class: "ico", "aria-hidden": "true" }, emojiOf(d)),
+      blk ? el("span", { class: "ico-badge", "aria-hidden": "true" }, "⛔") : null),
+    el("td", { class: "c-name" },
+      el("div", { class: "name-line" }, el("span", { class: "nm" }, d.name), ...badges),
+      el("div", { class: "sub" }, connTag(conn), el("span", { class: "mono" }, d.ip || ""))),
+    el("td", { class: "c-conn" }, connTag(conn)),
+    el("td", { class: "c-down" }, d.online ? `↓ ${fmtRate(d.down_bps)}` : "—",
+      d.online ? el("span", { class: "v-up" }, `↑ ${fmtRate(d.up_bps)}`) : null),
+    el("td", { class: "c-up" }, d.online ? fmtRate(d.up_bps) : "—"),
+    el("td", { class: "c-today" }, el("span", { class: "pfx" }, "сегодня "), fmtBytes(d.today_down + d.today_up)),
+  );
 }
 
 function renderTable() {
   // Сортировка по трафику за сегодня: меняется медленно, строки не прыгают под курсором
   const rows = [...state.devices].sort((a, b) => (b.online - a.online) ||
     ((b.today_down + b.today_up) - (a.today_down + a.today_up)) || a.name.localeCompare(b.name));
-  $("dev-rows").replaceChildren(...rows.map((d) => el("tr",
-    { class: `${d.online ? "" : "offline"} ${d.mac === selected ? "selected" : ""}`, onclick: () => select(d.mac) },
-    el("td", {}, d.blocked || d.sched_block ? "⛔" : EMOJI[iconOf(d)]),
-    el("td", { class: "name", title: `${d.name} — ${d.ip}` }, d.name, d.known ? null : el("span", { class: "badge-new" }, "новое")),
-    el("td", {}, el("span", { class: `tag ${d.conn}` }, CONN[d.conn] || d.conn)),
-    el("td", {}, d.online ? fmtRate(d.down_bps) : "—"),
-    el("td", {}, d.online ? fmtRate(d.up_bps) : "—"),
-    el("td", {}, fmtBytes(d.today_down + d.today_up)),
-  )));
+  $("dev-empty").hidden = rows.length > 0;
+  document.querySelector(".tbl.devices").hidden = rows.length === 0;
+  syncRows($("dev-rows"), rows, fillDevRow);
 }
 
+let evSig = "";
 function renderEvents() {
+  const list = state.events.slice(0, 40);
   const byMac = Object.fromEntries(state.devices.map((d) => [d.mac, d.name]));
-  $("events").replaceChildren(...state.events.slice(0, 40).map((e) => el("li", { class: e.kind },
-    `${fmtTime(e.ts)}  `, e.mac ? el("b", {}, byMac[e.mac] || e.mac) : null, e.mac ? " — " : "", e.text)));
+  const sig = list.map((e) => `${e.id}\u0001${e.mac ? byMac[e.mac] || e.mac : ""}`).join("\u0002");
+  if (sig === evSig && $("events").children.length) return;
+  evSig = sig;
+  const ul = $("events");
+  if (!list.length) ul.replaceChildren(el("li", { class: "ev-empty" }, "Событий пока нет"));
+  else ul.replaceChildren(...list.map((e) => {
+    const k = String(e.kind || "");
+    const icon = k === "new" ? "🆕" : k === "error" ? "⚠" : k === "info" ? "ⓘ" : "•";
+    return el("li", { class: `ev ev-${k.replace(/[^a-z]/g, "")}` },
+      el("span", { class: "ev-time" }, fmtTime(e.ts)),
+      el("span", { class: "ev-icon", "aria-hidden": "true" }, icon),
+      el("span", { class: "ev-text" }, e.mac ? el("b", {}, byMac[e.mac] || e.mac) : null, e.mac ? " — " : "", e.text));
+  }));
+  $("events-more").hidden = list.length <= 10;
 }
+$("events-more").addEventListener("click", (ev) => {
+  const ul = $("events");
+  const on = !ul.classList.contains("expanded");
+  ul.classList.toggle("expanded", on);
+  ev.currentTarget.textContent = on ? "Свернуть" : "Показать ещё";
+  ev.currentTarget.setAttribute("aria-expanded", String(on));
+});
 
 // ---------- итог за месяц ----------
 let monthLoadedAt = 0;
@@ -274,15 +590,48 @@ function monthTitle(ym) {
   return `${s[0].toUpperCase()}${s.slice(1)} ${y}`;
 }
 
+function fillMonthRow(tr, d) {
+  const sel = d.mac === selected;
+  tr.className = sel ? "selected" : "";
+  tr.setAttribute("aria-selected", String(sel));
+  tr.title = d.name;
+  const pct = (d.share || 0) * 100;
+  tr.replaceChildren(
+    el("td", { class: "c-icon" }, el("span", { class: "ico", "aria-hidden": "true" }, EMOJI[d.icon] || EMOJI.unknown)),
+    el("td", { class: "c-name" },
+      el("div", { class: "name-line" }, el("span", { class: "nm" }, d.name)),
+      el("div", { class: "sub" }, `↓ ${fmtBytes(d.down)} · ↑ ${fmtBytes(d.up)}`)),
+    el("td", { class: "c-down" }, fmtBytes(d.down)),
+    el("td", { class: "c-up" }, fmtBytes(d.up)),
+    el("td", { class: "c-total" }, el("b", {}, fmtBytes(d.down + d.up))),
+    el("td", { class: "c-share" }, el("span", { class: "share" },
+      el("span", { class: "share-bar", "aria-hidden": "true" },
+        el("i", { style: pct > 0 ? `width: max(2px, ${pct.toFixed(1)}%)` : "width: 0" })),
+      el("span", { class: "share-pct" }, `${comma(pct.toFixed(d.share < 0.1 ? 1 : 0))}%`))),
+  );
+}
+function syncMonthSelected() {
+  for (const tr of $("month-rows").children) {
+    if (!tr.dataset.mac) continue;
+    const sel = tr.dataset.mac === selected;
+    tr.classList.toggle("selected", sel);
+    tr.setAttribute("aria-selected", String(sel));
+  }
+}
+
+let monthReq = 0;
 async function loadMonth() {
   monthLoadedAt = Date.now();
   const sel = $("month-sel");
+  const req = ++monthReq;
   let m;
   try {
     m = await api(`/api/month${sel.value ? `?month=${encodeURIComponent(sel.value)}` : ""}`);
   } catch (e) {
     return;   // 401 обработан в api(); остальное — попробуем при следующем обновлении
   }
+  if (req !== monthReq) return;   // пришёл ответ на устаревший запрос — показываем только последний
+  if (!$("login").hidden) return;
   // список месяцев перестраиваем, только если он изменился (чтобы не сбить выбор)
   const opts = [...sel.options].map((o) => o.value).join();
   if (opts !== m.months.join()) {
@@ -290,141 +639,981 @@ async function loadMonth() {
   }
 
   const total = m.total_down + m.total_up;
-  $("month-total").replaceChildren("Всего ", el("b", {}, fmtBytes(total)),
-    `  (↓ ${fmtBytes(m.total_down)}, ↑ ${fmtBytes(m.total_up)})`);
+  $("month-total").replaceChildren(
+    el("span", { class: "month-big" }, fmtBytes(total)),
+    el("span", { class: "month-sub" }, `↓ ${fmtBytes(m.total_down)} · ↑ ${fmtBytes(m.total_up)}`));
 
   const note = $("month-note");
   const expected = m.days_so_far;
-  note.className = `month-note${m.days_with_data < expected ? " warn" : ""}`;
+  const partial = m.days_with_data > 0 && m.days_with_data < expected;
+  note.className = `month-note${partial ? " warn" : ""}`;
   note.textContent = m.days_with_data === 0
-    ? "За этот месяц данных нет."
-    : `Данные есть за ${m.days_with_data} из ${expected} ${m.current ? "прошедших дней месяца" : "дней"}.` +
-      (m.days_with_data < expected ? " В остальные дни программа не работала — итог неполный." : "");
+    ? ""
+    : `${partial ? "ⓘ " : ""}Данные есть за ${m.days_with_data} из ${expected} ${m.current ? "прошедших дней месяца" : "дней"}.` +
+      (partial ? " В остальные дни программа не работала — итог неполный." : "");
 
-  $("month-rows").replaceChildren(...m.devices.map((d) => el("tr", { onclick: () => select(d.mac) },
-    el("td", {}, EMOJI[d.icon] || EMOJI.unknown),
-    el("td", { class: "name", title: d.name }, d.name),
-    el("td", {}, fmtBytes(d.down)),
-    el("td", {}, fmtBytes(d.up)),
-    el("td", {}, el("b", {}, fmtBytes(d.down + d.up))),
-    el("td", {}, el("span", { class: "share" },
-      el("span", { class: "bar" }, el("i", { style: `width:${(d.share * 100).toFixed(1)}%` })),
-      `${(d.share * 100).toFixed(d.share < 0.1 ? 1 : 0)}%`)),
-  )));
+  const empty = m.devices.length === 0;
+  $("month-empty").hidden = !empty;
+  document.querySelector(".tbl.month").hidden = empty;
+  $("month-total").hidden = empty;
+  syncRows($("month-rows"), m.devices, fillMonthRow);
 }
 
 $("month-sel").addEventListener("change", loadMonth);
 
-// ---------- карточка устройства ----------
-function select(mac) {
-  selected = selected === mac ? null : mac;
+// ---------- карта сети ----------
+const R_HUB = 130, R0 = 260, BLOCK_H = 92, NODE_SHIFT = 20;   // центр отпечатка ниже центра круга на 20
+const M = {
+  vp: null, gBranch: null, gLinks: null, gHubs: null, gNodes: null,
+  nodes: new Map(), hubs: {}, key: null, world: null,
+  view: { k: 1, tx: 0, ty: 0 }, W: 0, H: 0, userMoved: false,
+  viewRaf: 0, posRaf: 0, dragged: false, hintShown: false,
+};
+const mapSvg = $("map");
+const f1 = (v) => (Math.round(v * 10) / 10).toString();
+const easeOut = (t) => 1 - Math.pow(1 - t, 3);
+let measureCtx = null;
+function measure(text, font) {
+  if (!measureCtx) measureCtx = document.createElement("canvas").getContext("2d");
+  measureCtx.font = font;
+  return measureCtx.measureText(text).width;
+}
+const fontFamily = () => getComputedStyle(document.documentElement).getPropertyValue("--font").trim() || "sans-serif";
+function truncName(s) {
+  const a = Array.from(String(s));
+  return a.length > 16 ? `${a.slice(0, 15).join("")}…` : String(s);
+}
+const lineW = (mbps) => Math.min(10, Math.max(2, 2 + 2.6 * Math.log10(1 + 4 * Math.max(0, mbps))));
+
+function mapReset() {
+  cancelAnimationFrame(M.viewRaf); cancelAnimationFrame(M.posRaf);
+  M.vp = null; M.nodes.clear(); M.hubs = {}; M.key = null; M.world = null; M.userMoved = false;
+}
+function mapEnsure() {
+  if (M.vp && M.vp.parentNode === mapSvg) return;
+  mapReset();
+  M.gBranch = svg("g", { class: "branches" });
+  M.gLinks = svg("g", { class: "links" });
+  M.gHubs = svg("g", { class: "hubs" });
+  M.gNodes = svg("g", { class: "nodes" });
+  const router = svg("g", { class: "router", "aria-hidden": "true" },
+    svg("circle", { class: "router-circle", r: 44 }),
+    svg("text", { class: "router-emoji" }, "📡"),
+    svg("text", { class: "router-lbl", y: 64 }, "Роутер"));
+  M.vp = svg("g", { class: "viewport" }, M.gBranch, M.gLinks, M.gHubs, M.gNodes, router);
+  mapSvg.replaceChildren(M.vp);
+  applyView();
+}
+
+/* 5.4 Раскладка без наложений. groups: {lan:[], wifi24:[], wifi5:[]} уже отсортированы. */
+function computeLayout(groups) {
+  const ff = fontFamily();
+  const speedW = measure("↓ 888,8 Кбит/с", `400 12px ${ff}`);
+  const rhoOf = (w) => 0.5 * Math.hypot(Math.max(w, 52), BLOCK_H) + 6;
+  const info = {};
+  let wSum = 0;
+  for (const c of BRANCHES) {
+    const items = groups[c].map((d) => {
+      const label = truncName(d.name);
+      const nameW = measure(label, `600 13px ${ff}`);
+      const labelW = Math.max(nameW, speedW) + 12;
+      return { d, label, nameW, labelW, rho: rhoOf(labelW) };
+    });
+    const rhoB = items.length ? Math.max(...items.map((i) => i.rho)) : rhoOf(speedW + 12);
+    const w = Math.max(items.length, 1) * rhoB + 40;
+    info[c] = { items, rhoB, w };
+    wSum += w;
+  }
+  // шаг 2: секторы, минимум 70°, остальные перенормировать пропорционально весу
+  const MIN = (70 * Math.PI) / 180, TAU = 2 * Math.PI;
+  const theta = {};
+  const fixed = new Set();
+  for (const c of BRANCHES) theta[c] = (TAU * info[c].w) / wSum;
+  for (let iter = 0; iter < BRANCHES.length; iter++) {
+    let changed = false;
+    for (const c of BRANCHES) if (!fixed.has(c) && theta[c] < MIN) { fixed.add(c); changed = true; }
+    if (!changed) break;
+    const rest = TAU - fixed.size * MIN;
+    const wFree = BRANCHES.filter((c) => !fixed.has(c)).reduce((s, c) => s + info[c].w, 0);
+    for (const c of BRANCHES) theta[c] = fixed.has(c) ? MIN : (rest * info[c].w) / wFree;
+  }
+  // середина «Кабеля» — 180°, дальше по часовой (в SVG угол растёт по часовой)
+  let acc = Math.PI - theta.lan / 2;
+  const phi = {};
+  for (const c of BRANCHES) { phi[c] = acc + theta[c] / 2; acc += theta[c]; }
+
+  const pos = new Map();
+  const hubs = {};
+  const box = { minX: -70, minY: -60, maxX: 70, maxY: 84 };   // роутер с подписью
+  const grow = (x0, y0, x1, y1) => {
+    box.minX = Math.min(box.minX, x0); box.minY = Math.min(box.minY, y0);
+    box.maxX = Math.max(box.maxX, x1); box.maxY = Math.max(box.maxY, y1);
+  };
+  // Подпись хаба «Кабель · 3»: снаружи хаба, без наложения на хаб, роутер и узлы ветки.
+  const placed = [[-44, -44, 44, 74]];                       // роутер с подписью
+  const ew = measure("нет устройств", `400 12px ${ff}`) + 12;
+  const hit = (r, list) => list.some((q) => r[0] < q[2] && q[0] < r[2] && r[1] < q[3] && q[1] < r[3]);
+  function placeHubLabel(c, hx, hy) {
+    const n = info[c].items.length, ph = phi[c];
+    const co = Math.cos(ph), si = Math.sin(ph);
+    const label = `${CONN[c]} · ${n}`;
+    const lw = measure(label, `600 13px ${ff}`) + 12, lh = 22;
+    const rects = BRANCHES.flatMap((b) => info[b].nodeRects || []);
+    const tRad = Math.min(Math.abs(co) > 1e-6 ? (40 + lw / 2) / Math.abs(co) : Infinity,
+      Math.abs(si) > 1e-6 ? (40 + lh / 2) / Math.abs(si) : Infinity);
+    const vy = 32 + 8 + lh / 2, sx = 32 + 8 + lw / 2;
+    const vdir = si < -0.2 ? -1 : 1;
+    const cands = [];
+    if (tRad <= 64) cands.push([co * Math.max(tRad, 48), si * Math.max(tRad, 48), si < 0 ? -1 : 1]);
+    cands.push([0, vdir * vy, vdir], [0, -vdir * vy, -vdir], [co >= 0 ? sx : -sx, 0, 1], [co >= 0 ? -sx : sx, 0, 1]);
+    const rectOf = ([lx, ly, dir]) => [
+      [hx + lx - lw / 2, hy + ly - lh / 2, hx + lx + lw / 2, hy + ly + lh / 2],
+      n ? null : [hx + lx - ew / 2, hy + ly + dir * 20 - 8, hx + lx + ew / 2, hy + ly + dir * 20 + 8]];
+    const others = [...rects, ...placed, ...BRANCHES.map((b) => {
+      const x = R_HUB * Math.cos(phi[b]), y = R_HUB * Math.sin(phi[b]);
+      return [x - 34, y - 34, x + 34, y + 34];
+    })];
+    let pick = cands[0];
+    for (const cand of cands) {
+      const [r, e] = rectOf(cand);
+      if (!hit(r, others) && !(e && hit(e, others))) { pick = cand; break; }
+    }
+    const [lx, ly, dir] = pick;
+    const [r, e] = rectOf(pick);
+    placed.push(r);
+    if (e) placed.push(e);
+    hubs[c] = { x: hx, y: hy, phi: ph, n, label, lx, ly, lw, lh, ex: lx, ey: ly + dir * 20 };
+    grow(hx - 34, hy - 34, hx + 34, hy + 34);
+    grow(r[0], r[1], r[2], r[3]);
+    if (e) grow(e[0], e[1], e[2], e[3]);
+  }
+  for (const c of BRANCHES) {
+    const { items, rhoB } = info[c];
+    const th = theta[c], ph = phi[c], n = items.length;
+    // шаг 3: хаб на R_HUB под углом φb; его подпись ставится после всех узлов (placeHubLabel)
+    const nodeRects = info[c].nodeRects = [];
+    if (!n) continue;
+
+    // шаг 4: кольца вокруг роутера внутри сектора
+    const delta = 2 * rhoB + 16;
+    const rings = [];
+    let left = n;
+    for (let i = 0; left > 0; i++) {
+      const R = R0 + i * delta;
+      const a = th - (2 * rhoB) / R;
+      const cap = Math.max(1, Math.floor((a * R) / (2 * rhoB * 1.04)));
+      const cnt = Math.min(cap, left);
+      rings.push({ R, a, cap, count: cnt });
+      left -= cnt;
+    }
+    const last = rings[rings.length - 1];
+    if (rings.length >= 2 && last.count < 0.4 * last.cap) {
+      // выравнивание: все n по кольцам пропорционально вместимости (метод наибольшего остатка)
+      const capSum = rings.reduce((s, r) => s + r.cap, 0);
+      let given = 0;
+      const fr = rings.map((r, i) => {
+        const raw = (n * r.cap) / capSum;
+        r.count = Math.min(r.cap, Math.floor(raw));
+        given += r.count;
+        return { i, f: raw - Math.floor(raw) };
+      }).sort((a, b) => b.f - a.f);
+      for (let k = 0; given < n && k < fr.length * 2; k++) {
+        const r = rings[fr[k % fr.length].i];
+        if (r.count < r.cap) { r.count++; given++; }
+      }
+    }
+    let idx = 0;
+    rings.forEach((rg, ri) => {
+      const cnt = rg.count;
+      if (!cnt) return;
+      const dl = Math.min(rg.a / cnt, (2.2 * rhoB) / rg.R);
+      let off = ri % 2 ? dl / 2 : 0;                              // шахматный сдвиг
+      if (((cnt - 1) * dl) / 2 + off > rg.a / 2 + 1e-9) off = 0;  // не выходить за полезную дугу
+      for (let j = 0; j < cnt; j++, idx++) {
+        const it = items[idx];
+        const ang = ph + (j - (cnt - 1) / 2) * dl + off;
+        const px = rg.R * Math.cos(ang), py = rg.R * Math.sin(ang);
+        pos.set(it.d.mac, { x: px, y: py - NODE_SHIFT, label: it.label, labelW: it.labelW, nameW: it.nameW });
+        const bw = Math.max(it.labelW, 52);
+        nodeRects.push([px - bw / 2, py - BLOCK_H / 2, px + bw / 2, py + BLOCK_H / 2]);
+        grow(px - it.rho, py - it.rho, px + it.rho, py + it.rho);   // шаг 5: по отпечаткам
+      }
+    });
+  }
+  for (const c of BRANCHES) placeHubLabel(c, R_HUB * Math.cos(phi[c]), R_HUB * Math.sin(phi[c]));
+  return { pos, hubs, world: box };
+}
+
+function makeHub(conn) {
+  const shape = conn === "lan"
+    ? svg("rect", { class: "hub-shape", x: -32, y: -32, width: 64, height: 64, rx: 16 })
+    : svg("circle", { class: "hub-shape", r: 32 });
+  const h = {
+    conn, x: null, y: null, tx: 0, ty: 0,
+    lblBg: svg("rect", { class: "hub-lbl-bg", rx: 6 }),
+    lbl: svg("text", { class: "hub-lbl" }),
+    empty: svg("text", { class: "hub-empty" }),
+    line: svg("path", { class: `link branch c-${conn}` }),
+  };
+  h.g = svg("g", { class: `hub c-${conn}`, "aria-hidden": "true" },
+    shape, svg("text", { class: "hub-text" }, conn === "lan" ? "🔌" : conn === "wifi24" ? "2.4" : "5"),
+    h.lblBg, h.lbl, h.empty);
+  M.gHubs.append(h.g);
+  M.gBranch.append(h.line);
+  return h;
+}
+
+function makeNode(mac) {
+  const n = {
+    mac, x: 0, y: 0, tx: 0, ty: 0, conn: "lan", hl: false,
+    title: svg("title"),
+    emoji: svg("text", { class: "emoji" }),
+    bgFull: svg("rect", { class: "bg-full", rx: 6 }),
+    bgName: svg("rect", { class: "bg-name", rx: 6 }),
+    name: svg("text", { class: "name", y: 42 }),
+    speed: svg("text", { class: "speed", y: 58 }),
+    badgeC: svg("circle", { r: 10 }),
+    badgeT: svg("text", {}),
+    link: svg("path", { class: "link" }),
+    flow: svg("path", { class: "link-flow", display: "none" }),
+  };
+  n.badge = svg("g", { class: "badge-g", transform: "translate(19,-19)", display: "none" }, n.badgeC, n.badgeT);
+  n.g = svg("g", { class: "node entering", tabindex: 0, role: "button", "data-mac": mac },
+    n.title,
+    svg("circle", { class: "halo", r: 40 }),
+    svg("circle", { class: "sel-ring", r: 33 }),
+    svg("g", { class: "node-body" }, svg("circle", { class: "node-circle", r: 26 }), n.emoji),
+    svg("g", { class: "labels" }, n.bgFull, n.bgName, n.name, n.speed),
+    n.badge,
+    svg("circle", { class: "focus-ring", r: 34 }));
+  n.g.addEventListener("animationend", () => n.g.classList.remove("entering"), { once: true });
+  n.g.addEventListener("click", () => { if (!M.dragged) select(mac, n.g); });
+  const hl = (on) => { n.hl = on; n.link.classList.toggle("hl", on); };
+  n.g.addEventListener("pointerenter", () => hl(true));
+  n.g.addEventListener("pointerleave", () => hl(document.activeElement === n.g));
+  n.g.addEventListener("focus", () => hl(true));
+  n.g.addEventListener("blur", () => hl(false));
+  M.gLinks.append(n.link, n.flow);
+  return n;
+}
+
+function groupVisible() {
+  const showOff = $("show-offline").checked;
+  const groups = { lan: [], wifi24: [], wifi5: [] };
+  for (const d of state.devices) if (d.online || showOff) groups[connOf(d)].push(d);
+  for (const c of BRANCHES) {
+    groups[c].sort((a, b) => a.name.localeCompare(b.name, "ru") || (a.mac < b.mac ? -1 : a.mac > b.mac ? 1 : 0));
+  }
+  return groups;
+}
+
+function renderMap() {
+  mapEnsure();
+  const groups = groupVisible();
+  const key = ($("show-offline").checked ? "1" : "0") + BRANCHES.map((c) =>
+    `${c}:${groups[c].map((d) => `${d.mac}\u0001${d.name}\u0001${iconOf(d)}`).join("\u0002")}`).join("\u0003");
+  if (key !== M.key) { M.key = key; relayout(groups); }
+  updateMapLive(groups);
+  const nVis = BRANCHES.reduce((s, c) => s + groups[c].length, 0);
+  $("map-empty").hidden = nVis > 0;
+  if (!nVis) {
+    const none = state.devices.length === 0;
+    setText($("map-empty-title"), none ? "Пока никого нет" : "Все устройства не в сети");
+    setText($("map-empty-text"), none
+      ? "Как только устройство подключится к роутеру, оно появится здесь."
+      : "Включите «Показывать офлайн», чтобы увидеть их на карте.");
+  }
+}
+
+function relayout(groups) {
+  const L = computeLayout(groups);
+  const first = !M.world;
+  for (const c of BRANCHES) {
+    const h = M.hubs[c] || (M.hubs[c] = makeHub(c));
+    const hl = L.hubs[c];
+    h.tx = hl.x; h.ty = hl.y;
+    if (h.x === null) { h.x = hl.x; h.y = hl.y; }
+    setText(h.lbl, hl.label);
+    h.lbl.setAttribute("x", f1(hl.lx)); h.lbl.setAttribute("y", f1(hl.ly));
+    h.lblBg.setAttribute("x", f1(hl.lx - hl.lw / 2)); h.lblBg.setAttribute("y", f1(hl.ly - hl.lh / 2));
+    h.lblBg.setAttribute("width", f1(hl.lw)); h.lblBg.setAttribute("height", f1(hl.lh));
+    h.empty.setAttribute("x", f1(hl.ex)); h.empty.setAttribute("y", f1(hl.ey));
+    h.empty.setAttribute("display", hl.n ? "none" : "inline");
+  }
+  const seen = new Set();
+  const order = [];
+  for (const c of BRANCHES) {
+    for (const d of groups[c]) {
+      const p = L.pos.get(d.mac);
+      let n = M.nodes.get(d.mac);
+      if (!n) { n = makeNode(d.mac); M.nodes.set(d.mac, n); n.x = p.x; n.y = p.y; }
+      n.conn = c; n.tx = p.x; n.ty = p.y;
+      setText(n.name, p.label);
+      setText(n.emoji, emojiOf(d));
+      const w = p.labelW, nw = p.nameW + 12;
+      n.bgFull.setAttribute("x", f1(-w / 2)); n.bgFull.setAttribute("y", "29.5");
+      n.bgFull.setAttribute("width", f1(w)); n.bgFull.setAttribute("height", "38");
+      n.bgName.setAttribute("x", f1(-nw / 2)); n.bgName.setAttribute("y", "31");
+      n.bgName.setAttribute("width", f1(nw)); n.bgName.setAttribute("height", "22");
+      seen.add(d.mac);
+      order.push(n);
+    }
+  }
+  for (const [mac, n] of M.nodes) {
+    if (!seen.has(mac)) { n.g.remove(); n.link.remove(); n.flow.remove(); M.nodes.delete(mac); }
+  }
+  // порядок Tab: Кабель → 2.4 → 5, внутри — как в шаге 0
+  const active = document.activeElement;
+  order.forEach((n, i) => {
+    const at = M.gNodes.children[i];
+    if (at !== n.g) M.gNodes.insertBefore(n.g, at || null);
+  });
+  if (active && active.isConnected && M.gNodes.contains(active) && document.activeElement !== active) {
+    active.focus({ preventScroll: true });
+  }
+  M.world = L.world;
+  animatePositions(!first);
+  if (!M.userMoved) { const f = fitTarget(); if (f) animateView(f, !first); }
+  else animateView(clampView(M.view), false);
+}
+
+function animatePositions(animate) {
+  cancelAnimationFrame(M.posRaf);
+  const items = [...M.nodes.values(), ...Object.values(M.hubs)];
+  if (!animate || reduceMotion()) {
+    for (const it of items) { it.x = it.tx; it.y = it.ty; }
+    drawPositions();
+    return;
+  }
+  for (const it of items) { it.fx = it.x; it.fy = it.y; }
+  const t0 = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - t0) / 320);
+    const e = easeOut(t);
+    for (const it of items) { it.x = it.fx + (it.tx - it.fx) * e; it.y = it.fy + (it.ty - it.fy) * e; }
+    drawPositions();
+    if (t < 1) M.posRaf = requestAnimationFrame(step);
+  };
+  M.posRaf = requestAnimationFrame(step);
+}
+
+function drawPositions() {
+  for (const h of Object.values(M.hubs)) {
+    h.g.setAttribute("transform", `translate(${f1(h.x)} ${f1(h.y)})`);
+    h.line.setAttribute("d", `M0 0L${f1(h.x)} ${f1(h.y)}`);
+  }
+  for (const n of M.nodes.values()) {
+    n.g.setAttribute("transform", `translate(${f1(n.x)} ${f1(n.y)})`);
+    const h = M.hubs[n.conn];
+    const ry = n.y + NODE_SHIFT;                  // точка на кольце
+    const a = Math.atan2(ry, n.x), r = Math.hypot(n.x, ry);
+    const cr = (R_HUB + r) / 2;                    // контрольная точка на луче узла
+    const d = `M${f1(h.x)} ${f1(h.y)}Q${f1(Math.cos(a) * cr)} ${f1(Math.sin(a) * cr)} ${f1(n.x)} ${f1(n.y)}`;
+    n.link.setAttribute("d", d);
+    n.flow.setAttribute("d", d);
+  }
+}
+
+function updateMapLive(groups) {
+  for (const c of BRANCHES) {
+    let sum = 0;
+    for (const d of groups[c]) {
+      const n = M.nodes.get(d.mac);
+      if (!n) continue;
+      const blk = !!(d.blocked || d.sched_block);
+      const sel = d.mac === selected;
+      const mbps = d.online ? (d.down_bps * 8) / 1e6 : 0;
+      if (d.online) sum += d.down_bps;
+      const cl = n.g.classList;
+      for (const x of BRANCHES) cl.toggle(`c-${x}`, x === c);
+      cl.toggle("offline", !d.online);
+      cl.toggle("new", !d.known);
+      cl.toggle("blocked", blk);
+      cl.toggle("selected", sel);
+      setText(n.emoji, emojiOf(d));
+      const speed = d.online ? `↓ ${fmtRate(d.down_bps)}` : "офлайн";
+      setText(n.speed, speed);
+      setText(n.title, `${d.name}\n${d.ip}  ${d.mac}`);
+      setAttr(n.g, "aria-label", [d.name, CONN[c], speed, d.known ? "" : "новое", d.blocked ? "без интернета" : d.sched_block ? "по расписанию без интернета" : ""].filter(Boolean).join(", "));
+      setAttr(n.g, "aria-pressed", String(sel));
+      if (blk) { setAttr(n.badge, "class", "badge-g b-block"); setText(n.badgeT, "⛔"); setAttr(n.badge, "display", "inline"); }
+      else if (!d.known) { setAttr(n.badge, "class", "badge-g b-new"); setText(n.badgeT, "?"); setAttr(n.badge, "display", "inline"); }
+      else setAttr(n.badge, "display", "none");
+      const w = blk ? 2 : !d.online ? 1.5 : lineW(mbps);
+      const lc = n.link.classList;
+      for (const x of BRANCHES) lc.toggle(`c-${x}`, x === c);
+      lc.toggle("blocked", blk);
+      lc.toggle("off", !blk && !d.online);
+      lc.toggle("sel", sel);
+      setAttr(n.link, "stroke-width", f1(w));
+      const flowing = d.online && !blk && mbps >= 0.05;
+      setAttr(n.flow, "display", flowing ? "inline" : "none");
+      if (flowing) setAttr(n.flow, "stroke-width", f1(Math.max(1.5, w * 0.35)));
+    }
+    const h = M.hubs[c];
+    if (h) {
+      setAttr(h.line, "stroke-width", f1(lineW((sum * 8) / 1e6) + 2));
+      if (!groups[c].length) {
+        const hasOff = state.devices.some((d) => connOf(d) === c);
+        setText(h.empty, hasOff ? "все не в сети" : "нет устройств");
+      }
+    }
+  }
+}
+
+// ---------- 5.5 масштаб и перемещение ----------
+function applyView() {
+  if (!M.vp) return;
+  const { k, tx, ty } = M.view;
+  M.vp.setAttribute("transform", `translate(${tx.toFixed(2)} ${ty.toFixed(2)}) scale(${k.toFixed(4)})`);
+  mapSvg.classList.toggle("zoom-far", k < 0.6);
+  mapSvg.classList.toggle("zoom-xfar", k < 0.42);
+  if (k < 0.42 && M.nodes.size && !M.hintShown) {
+    M.hintShown = true;
+    let seen = false;
+    try { seen = !!sessionStorage.getItem("netmap-zoomhint"); sessionStorage.setItem("netmap-zoomhint", "1"); } catch (e) { /* ignore */ }
+    if (!seen) { $("map-hint").hidden = false; setTimeout(() => { $("map-hint").hidden = true; }, 4000); }
+  }
+}
+function fitTarget() {
+  const w = M.world;
+  if (!w || !M.W || !M.H) return null;
+  const bw = w.maxX - w.minX, bh = w.maxY - w.minY;
+  const k = Math.min(M.W / (bw + 64), M.H / (bh + 64), 1.25);
+  return { k, tx: M.W / 2 - k * (w.minX + w.maxX) / 2, ty: M.H / 2 - k * (w.minY + w.maxY) / 2 };
+}
+function kLimits() {
+  const f = fitTarget();
+  return [Math.max(0.25, (f ? f.k : 1) * 0.5), 3];
+}
+function clampView(v) {
+  const [kMin, kMax] = kLimits();
+  const k = Math.min(kMax, Math.max(kMin, v.k));
+  let { tx, ty } = v;
+  const w = M.world;
+  if (w && M.W && M.H) {
+    // хотя бы 25% мира остаётся в кадре
+    const ws = k * (w.maxX - w.minX), hs = k * (w.maxY - w.minY);
+    const nx = Math.min(0.25 * ws, 0.5 * M.W), ny = Math.min(0.25 * hs, 0.5 * M.H);
+    tx = Math.min(M.W - nx - k * w.minX, Math.max(nx - k * w.maxX, tx));
+    ty = Math.min(M.H - ny - k * w.minY, Math.max(ny - k * w.maxY, ty));
+  }
+  return { k, tx, ty };
+}
+function animateView(to, animate) {
+  cancelAnimationFrame(M.viewRaf);
+  if (!animate || reduceMotion()) { M.view = to; applyView(); return; }
+  const from = { ...M.view };
+  const t0 = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - t0) / 320);
+    const e = easeOut(t);
+    M.view = { k: from.k + (to.k - from.k) * e, tx: from.tx + (to.tx - from.tx) * e, ty: from.ty + (to.ty - from.ty) * e };
+    applyView();
+    if (t < 1) M.viewRaf = requestAnimationFrame(step);
+  };
+  M.viewRaf = requestAnimationFrame(step);
+}
+function zoomAt(factor, px, py, animate) {
+  cancelAnimationFrame(M.viewRaf);
+  const v = M.view;
+  const [kMin, kMax] = kLimits();
+  const k = Math.min(kMax, Math.max(kMin, v.k * factor));
+  const f = k / v.k;
+  M.userMoved = true;
+  animateView(clampView({ k, tx: px - (px - v.tx) * f, ty: py - (py - v.ty) * f }), animate);
+}
+function panBy(dx, dy, animate) {
+  cancelAnimationFrame(M.viewRaf);
+  M.userMoved = true;
+  animateView(clampView({ k: M.view.k, tx: M.view.tx + dx, ty: M.view.ty + dy }), animate);
+}
+function fitMap(animate) {
+  M.userMoved = false;
+  const f = fitTarget();
+  if (f) animateView(f, animate);
+}
+function svgPoint(ev) {
+  const r = mapSvg.getBoundingClientRect();
+  return { x: ev.clientX - r.left, y: ev.clientY - r.top };
+}
+
+new ResizeObserver(() => {
+  const r = mapSvg.getBoundingClientRect();
+  if (!r.width || !r.height) return;
+  const oldW = M.W, oldH = M.H;
+  M.W = r.width; M.H = r.height;
+  mapSvg.setAttribute("viewBox", `0 0 ${f1(M.W)} ${f1(M.H)}`);
+  if (!M.world) return;
+  if (!M.userMoved || !oldW) { const f = fitTarget(); if (f) animateView(f, false); }
+  else animateView(clampView({ k: M.view.k, tx: M.view.tx + (M.W - oldW) / 2, ty: M.view.ty + (M.H - oldH) / 2 }), false);
+}).observe(mapSvg);
+
+mapSvg.addEventListener("wheel", (ev) => {
+  const dy = ev.deltaY * (ev.deltaMode === 1 ? 16 : ev.deltaMode === 2 ? M.H || 400 : 1);
+  // масштаб упёрся в предел — отдать колесо странице, чтобы её можно было прокрутить
+  const [kMin, kMax] = kLimits();
+  if ((dy > 0 && M.view.k <= kMin + 1e-6) || (dy < 0 && M.view.k >= kMax - 1e-6)) return;
+  ev.preventDefault();
+  const p = svgPoint(ev);
+  zoomAt(Math.exp(-dy * 0.0015), p.x, p.y, false);
+}, { passive: false });
+
+const ptrs = new Map();
+let gesture = null;
+let lastTap = null;
+let lastPtrType = "mouse";
+mapSvg.addEventListener("pointerdown", (ev) => {
+  lastPtrType = ev.pointerType;
+  if (ev.pointerType === "mouse" && ev.button !== 0) return;
+  if (ptrs.size === 0) M.dragged = false;
+  ptrs.set(ev.pointerId, svgPoint(ev));
+  if (ptrs.size === 1) {
+    gesture = { type: "maybe", id: ev.pointerId, sx: ptrs.get(ev.pointerId).x, sy: ptrs.get(ev.pointerId).y, v0: { ...M.view }, ptype: ev.pointerType };
+  } else if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    cancelAnimationFrame(M.viewRaf);
+    gesture = { type: "pinch", d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, m0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, v0: { ...M.view } };
+    for (const id of ptrs.keys()) { try { mapSvg.setPointerCapture(id); } catch (e) { /* ignore */ } }
+    M.dragged = true;
+  }
+});
+mapSvg.addEventListener("pointermove", (ev) => {
+  if (!ptrs.has(ev.pointerId) || !gesture) return;
+  ptrs.set(ev.pointerId, svgPoint(ev));
+  if (gesture.type === "maybe" || gesture.type === "pan") {
+    const p = ptrs.get(gesture.id);
+    if (!p) return;
+    const dx = p.x - gesture.sx, dy = p.y - gesture.sy;
+    if (gesture.type === "maybe") {
+      if (Math.hypot(dx, dy) < 4) return;
+      gesture.type = "pan";
+      M.dragged = true;
+      cancelAnimationFrame(M.viewRaf);
+      try { mapSvg.setPointerCapture(gesture.id); } catch (e) { /* ignore */ }
+      mapSvg.classList.add("grabbing");
+    }
+    M.userMoved = true;
+    M.view = clampView({ k: gesture.v0.k, tx: gesture.v0.tx + dx, ty: gesture.v0.ty + dy });
+    applyView();
+  } else if (gesture.type === "pinch" && ptrs.size >= 2) {
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
+    const m = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const [kMin, kMax] = kLimits();
+    const v0 = gesture.v0;
+    const k = Math.min(kMax, Math.max(kMin, (v0.k * d) / gesture.d0));
+    const f = k / v0.k;
+    M.userMoved = true;
+    M.view = clampView({ k, tx: m.x - (gesture.m0.x - v0.tx) * f, ty: m.y - (gesture.m0.y - v0.ty) * f });
+    applyView();
+  }
+});
+function endPointer(ev) {
+  if (!ptrs.has(ev.pointerId)) return;
+  const g = gesture;
+  ptrs.delete(ev.pointerId);
+  if (g && g.type === "pinch" && ptrs.size === 1) {
+    const [id, p] = [...ptrs.entries()][0];
+    gesture = { type: "pan", id, sx: p.x, sy: p.y, v0: { ...M.view } };
+    return;
+  }
+  if (ptrs.size) return;
+  mapSvg.classList.remove("grabbing");
+  // двойной тап по пустому месту
+  if (g && g.type === "maybe" && g.ptype === "touch" && ev.type === "pointerup" && !ev.target.closest(".node")) {
+    const p = svgPoint(ev);
+    const now = performance.now();
+    if (lastTap && now - lastTap.t < 320 && Math.hypot(p.x - lastTap.x, p.y - lastTap.y) < 30) {
+      zoomAt(1.6, p.x, p.y, true);
+      lastTap = null;
+    } else lastTap = { t: now, x: p.x, y: p.y };
+  }
+  gesture = null;
+}
+mapSvg.addEventListener("pointerup", endPointer);
+mapSvg.addEventListener("pointercancel", endPointer);
+mapSvg.addEventListener("click", (ev) => {
+  if (M.dragged) { ev.stopPropagation(); ev.preventDefault(); }
+}, true);
+mapSvg.addEventListener("dblclick", (ev) => {
+  if (ev.target.closest(".node")) return;
+  if (gesture || lastPtrType === "touch" || (ev.sourceCapabilities && ev.sourceCapabilities.firesTouchEvents)) return;
+  const p = svgPoint(ev);
+  zoomAt(ev.shiftKey ? 1 / 1.6 : 1.6, p.x, p.y, true);
+});
+mapSvg.addEventListener("keydown", (ev) => {
+  const node = ev.target.closest && ev.target.closest(".node");
+  if (node && (ev.key === "Enter" || ev.key === " ")) {
+    ev.preventDefault();
+    select(node.dataset.mac, node);
+    return;
+  }
+  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const step = ev.shiftKey ? 160 : 48;
+  const cx = M.W / 2, cy = M.H / 2;
+  switch (ev.key) {
+    case "+": case "=": zoomAt(1.4, cx, cy, true); break;
+    case "-": case "_": zoomAt(1 / 1.4, cx, cy, true); break;
+    case "0": fitMap(true); break;
+    case "ArrowLeft": panBy(step, 0, true); break;
+    case "ArrowRight": panBy(-step, 0, true); break;
+    case "ArrowUp": panBy(0, step, true); break;
+    case "ArrowDown": panBy(0, -step, true); break;
+    default: return;
+  }
+  ev.preventDefault();
+});
+// фокус на узле вне кадра — подвинуть карту к нему
+mapSvg.addEventListener("focusin", (ev) => {
+  const g = ev.target.closest && ev.target.closest(".node");
+  if (!g) return;
+  // только для фокуса с клавиатуры: при клике мышью узел уехал бы из-под курсора и клик не дошёл бы
+  if (!g.matches(":focus-visible")) return;
+  const n = M.nodes.get(g.dataset.mac);
+  if (!n) return;
+  const { k, tx, ty } = M.view;
+  const sx = tx + k * n.tx, sy = ty + k * (n.ty + NODE_SHIFT);
+  if (sx < 48 || sx > M.W - 48 || sy < 48 || sy > M.H - 72) {
+    animateView(clampView({ k, tx: M.W / 2 - k * n.tx, ty: M.H / 2 - k * (n.ty + NODE_SHIFT) }), true);
+  }
+});
+$("zoom-in").addEventListener("click", () => zoomAt(1.4, M.W / 2, M.H / 2, true));
+$("zoom-out").addEventListener("click", () => zoomAt(1 / 1.4, M.W / 2, M.H / 2, true));
+$("zoom-fit").addEventListener("click", () => fitMap(true));
+$("show-offline").addEventListener("change", render);
+
+// легенда (сворачивается на телефоне)
+function toggleLegend(on) {
+  $("map-legend").classList.toggle("open", on);
+  $("legend-btn").setAttribute("aria-expanded", String(on));
+}
+$("legend-btn").addEventListener("click", () => toggleLegend(!$("map-legend").classList.contains("open")));
+
+// полноэкранная карта (телефон); «Назад» сворачивает
+let mapFull = false, mapFullPushed = false;
+function setMapFull(on) {
+  if (on === mapFull) return;
+  mapFull = on;
+  if (on) {
+    try { history.pushState({ nmFull: true }, ""); mapFullPushed = true; } catch (e) { mapFullPushed = false; }
+  } else if (mapFullPushed) {
+    mapFullPushed = false;
+    if (history.state && history.state.nmFull) history.back();
+  }
+  $("map-card").classList.toggle("fullscreen", on);
+  const b = $("map-full");
+  b.setAttribute("aria-pressed", String(on));
+  b.setAttribute("aria-label", on ? "Свернуть карту" : "Развернуть карту");
+  syncDetailMode();
+}
+$("map-full").addEventListener("click", () => setMapFull(!mapFull));
+// «Назад»: сначала закрывает лист устройства (телефон), потом полноэкранную карту
+window.addEventListener("popstate", () => {
+  if (detailPushed) { detailPushed = false; if (selected) closeDetail(); return; }
+  if (history.state && history.state.nmFull) return;   // вернулись на запись карты — она остаётся
+  if (mapFull) { mapFullPushed = false; setMapFull(false); }
+});
+
+// ---------- панель устройства ----------
+let detailOpener = null;
+let detailPushed = false;   // для листа на телефоне добавлена запись в историю
+
+function select(mac, opener, opts = {}) {
+  if (selected === mac) {
+    if (opts.open) { focusSafe($("detail").querySelector(".detail-close")); return; }   // уже открыто
+    closeDetail(); return;
+  }
+  const first = !selected;
+  if (first || opener) detailOpener = opener || document.activeElement;
+  selected = mac;
+  if (first && mqPhone.matches && !detailPushed) {
+    try { history.pushState({ nmDetail: true }, ""); detailPushed = true; } catch (e) { detailPushed = false; }
+  }
   buildDetail();
+  if (!$("detail").hidden && first) {
+    const c = $("detail").querySelector(".detail-close");
+    if (c) c.focus({ preventScroll: true });
+  }
   render();
 }
+
+function closeDetail(restore = true) {
+  const box = $("detail");
+  const wasOpen = !box.hidden;
+  selected = null;
+  if (detailPushed) {
+    detailPushed = false;
+    if (history.state && history.state.nmDetail) history.back();
+  }
+  box.hidden = true;
+  box.replaceChildren();
+  syncDetailMode();
+  if (state) render();
+  if (restore && wasOpen) {
+    const o = detailOpener;
+    if (!focusSafe(o) && o && o.dataset && o.dataset.mac) {
+      const same = [...document.querySelectorAll("[data-mac]")].find((e) => e.dataset.mac === o.dataset.mac && e.tabIndex >= 0);
+      focusSafe(same);
+    }
+  }
+  if (!selected) detailOpener = null;
+}
+
+function syncDetailMode() {
+  const box = $("detail");
+  const open = !box.hidden;
+  const sheet = !mqDesktop.matches;
+  if (open && sheet) box.setAttribute("aria-modal", "true"); else box.removeAttribute("aria-modal");
+  $("detail-scrim").hidden = !(open && sheet);
+  // на ПК панель лежит поверх колонки — закрытое ею содержимое не должно получать фокус
+  const side = document.querySelector(".side");
+  if (side) side.inert = open && !sheet;
+  document.body.classList.toggle("lock", (open && mqPhone.matches) || mapFull);
+}
+$("detail-scrim").addEventListener("click", () => closeDetail());
 
 function device() { return state && state.devices.find((d) => d.mac === selected); }
 
 function msg(text, ok) {
   const m = document.querySelector("#detail .msg");
-  if (m) { m.className = `msg ${ok ? "ok" : "err"}`; m.textContent = text; }
+  if (m) { m.className = `msg ${ok ? "ok" : "err"}`; m.textContent = `${ok ? "✓" : "⚠"} ${text}`; }
 }
 
-async function act(path, body, okText) {
-  try { await api(path, body); await refresh(); buildDetail(); msg(okText, true); }
-  catch (e) { msg(e.message, false); }
+// Поля, которые сбрасывает каждое действие; остальной несохранённый ввод переживает перестройку панели.
+const ACT_FIELDS = {
+  save: ["alias", "icon"],
+  "lim-apply": ["lim-down", "lim-up"], "lim-clear": ["lim-down", "lim-up"],
+  "sched-add": ["s-start", "s-end", ...[0, 1, 2, 3, 4, 5, 6].map((i) => `day-${i}`)],
+};
+const SWAP_FOCUS = { block: "unblock", unblock: "block" };   // кнопка меняется на противоположную
+
+async function act(path, body, okText, button) {
+  const key = button && button.dataset ? button.dataset.k : null;
+  setBusy(button, true);
+  try {
+    await api(path, body);
+    const fresh = await refresh(true);
+    const reset = new Set(ACT_FIELDS[key] || []);
+    const drafts = [...$("detail").querySelectorAll("input[data-k], select[data-k]")]
+      .filter((e) => !reset.has(e.dataset.k))
+      .map((e) => [e.dataset.k, e.type === "checkbox" ? e.checked : e.value]);
+    buildDetail({ keepScroll: true, focusKey: SWAP_FOCUS[key] || key });
+    for (const [k, v] of drafts) {
+      const e = [...$("detail").querySelectorAll("[data-k]")].find((x) => x.dataset.k === k);
+      if (!e) continue;
+      if (e.type === "checkbox") e.checked = v; else e.value = v;
+    }
+    if (fresh === false) okText += " (данные на экране ещё не обновились)";
+    msg(okText, true);
+    toast(okText);
+  } catch (e) {
+    if (e.status !== 401) { msg(e.message, false); toast(e.message, "err"); }
+  } finally {
+    setBusy(button, false);
+  }
 }
 
-function buildDetail() {
+function field(id, label, input) {
+  return el("div", { class: "field" }, el("label", { for: id }, label), input);
+}
+const sec = (title, ...kids) => el("section", { class: "dsec" }, title ? el("h3", { class: "dsec-title" }, title) : null, ...kids);
+
+function buildDetail(opts = {}) {
   const box = $("detail");
   const d = device();
-  if (!d) { box.hidden = true; box.replaceChildren(); return; }
-  box.hidden = false;
-
-  const alias = el("input", { value: d.alias || "", placeholder: d.hostname || "имя", maxlength: 60 });
-  const icon = el("select", {},
-    el("option", { value: "" }, `Авто (${ICON_NAMES[d.icon_auto]})`),
-    ...state.icons.map((k) => el("option", { value: k, selected: d.icon === k }, `${EMOJI[k]} ${ICON_NAMES[k]}`)));
-  const mbit = (k) => (k ? String(k / 1000) : "");
-  const limDown = el("input", { type: "number", min: 0, step: 0.5, value: mbit(d.limit_down), placeholder: "∞" });
-  const limUp = el("input", { type: "number", min: 0, step: 0.5, value: mbit(d.limit_up), placeholder: "∞" });
-  const toKbps = (v) => (v.value ? Math.round(parseFloat(v.value) * 1000) : null);
-
-  const dayBoxes = DAYS.map((name, i) => el("input", { type: "checkbox", value: i, checked: true }));
-  const sStart = el("input", { type: "time", value: "23:00" });
-  const sEnd = el("input", { type: "time", value: "07:00" });
-  const schedList = el("ul", { class: "sched" });
-  const chart = svg("svg", { class: "chart", viewBox: "0 0 400 120", preserveAspectRatio: "none" });
-  const tabs = el("span", { class: "tabs" },
-    el("button", { type: "button", class: chartHours === 24 ? "on" : "", onclick: () => { chartHours = 24; buildDetail(); } }, "24 часа"),
-    " ",
-    el("button", { type: "button", class: chartHours === 168 ? "on" : "", onclick: () => { chartHours = 168; buildDetail(); } }, "7 дней"));
-
+  if (!d) {
+    box.hidden = true;
+    box.replaceChildren();
+    syncDetailMode();
+    return;
+  }
+  const active = document.activeElement;
+  const focusKey = opts.focusKey || (active && box.contains(active) ? active.getAttribute("data-k") : null);
+  const hadFocus = !!opts.focusKey || (active && box.contains(active));
+  const scroll = opts.keepScroll ? box.scrollTop : 0;
+  const conn = connOf(d);
   const blocked = !!d.blocked;
-  box.replaceChildren(
-    el("div", { class: "head" },
-      el("span", { class: "emoji" }, EMOJI[iconOf(d)]),
-      el("span", { class: "title" }, d.name),
-      el("button", { type: "button", class: "close", onclick: () => select(d.mac), title: "Закрыть" }, "✕")),
-    el("div", { class: "meta" },
-      "IP", el("span", {}, d.ip), "MAC", el("span", {}, d.mac),
-      "Имя в сети", el("span", {}, d.hostname || "—"),
-      "Связь", el("span", {}, CONN[d.conn] || d.conn),
-      "Сейчас", el("span", { id: "live" }),
-      "Сегодня", el("span", { id: "today" }),
-      "Впервые", el("span", {}, fmtTime(d.first_seen)),
-      "Последний раз", el("span", {}, fmtTime(d.last_seen))),
-    d.known ? null : el("div", { class: "row" },
-      el("span", {}, "⚠ Новое устройство."),
-      el("button", { type: "button", class: "primary", onclick: () => act("/api/device", { mac: d.mac, known: true }, "Отмечено как знакомое") }, "Это моё")),
-    el("div", { class: "row" }, el("label", {}, "Имя"), alias, icon,
-      el("button", { type: "button", onclick: () => act("/api/device", { mac: d.mac, alias: alias.value, icon: icon.value }, "Сохранено") }, "Сохранить")),
-    el("div", { class: "row" }, el("label", {}, "Лимит, Мбит/с"), "↓", limDown, "↑", limUp,
-      el("button", { type: "button", onclick: () => act("/api/limit", { mac: d.mac, down_kbps: toKbps(limDown), up_kbps: toKbps(limUp) }, "Лимит применён") }, "Применить"),
-      d.limit_down || d.limit_up ? el("button", { type: "button", onclick: () => act("/api/limit", { mac: d.mac, down_kbps: null, up_kbps: null }, "Лимит снят") }, "Снять") : null),
-    el("div", { class: "row" }, el("label", {}, "Доступ"),
-      blocked
-        ? el("button", { type: "button", class: "primary", onclick: () => act("/api/block", { mac: d.mac, blocked: false }, "Разблокировано") }, "Разблокировать")
-        : el("button", { type: "button", class: "danger", onclick: () => {
-            if (confirm(`Отключить «${d.name}» от интернета?`)) act("/api/block", { mac: d.mac, blocked: true }, "Заблокировано");
-          } }, "Заблокировать"),
-      d.sched_block ? el("span", {}, "⏰ сейчас действует расписание") : null),
-    el("div", {}, el("label", { class: "muted" }, "Расписание — без интернета:"), schedList),
-    el("div", { class: "row days" }, ...DAYS.map((n, i) => el("label", {}, dayBoxes[i], n))),
-    el("div", { class: "row" }, "с", sStart, "до", sEnd,
-      el("button", { type: "button", onclick: () => act("/api/schedules", {
-        mac: d.mac, days: dayBoxes.filter((b) => b.checked).map((b) => b.value).join(""), start: sStart.value, end: sEnd.value,
-      }, "Расписание добавлено") }, "Добавить")),
-    el("div", { class: "row" }, el("label", {}, "Трафик"), tabs),
-    chart,
-    el("div", { class: "msg" }),
-  );
+  const mac = d.mac;
+
+  // 1. шапка
+  const head = el("div", { class: "detail-head" },
+    el("div", { class: "detail-handle", "aria-hidden": "true" }),
+    el("div", { class: `detail-emoji c-${conn}`, "aria-hidden": "true" }, emojiOf(d)),
+    el("div", { class: "detail-titles" },
+      el("h2", { id: "detail-title", class: "detail-title", title: d.name }, d.name),
+      el("div", { class: "detail-sub" }, connTag(conn, true), el("span", { id: "detail-status", class: "dstatus" }))),
+    el("button", { type: "button", class: "btn btn-icon detail-close", "aria-label": "Закрыть", title: "Закрыть", "data-k": "close", onclick: () => closeDetail() }, iconX()));
+
+  // 2. новое устройство
+  const fresh = d.known ? null : el("div", { class: "plate plate-warn" },
+    el("span", {}, "⚠ Новое устройство. Если это ваше — отметьте."),
+    btn("Это моё", "primary", (b) => act("/api/device", { mac, known: true }, "Отмечено как знакомое", b), { k: "known" }));
+
+  // 3. живые цифры
+  const tiles = el("div", { class: "tiles" },
+    el("div", { class: "tile" }, el("div", { class: "tile-label" }, "Сейчас"), el("div", { id: "live", class: "tile-val" })),
+    el("div", { class: "tile" }, el("div", { class: "tile-label" }, "Сегодня"), el("div", { id: "today", class: "tile-val" })));
+
+  // 4. сведения
+  const info = el("details", { class: "dinfo", open: !mqPhone.matches },
+    el("summary", { "data-k": "info" }, "Сведения об устройстве"),
+    el("dl", {},
+      el("dt", {}, "IP"), el("dd", { class: "mono" }, d.ip || "—"),
+      el("dt", {}, "MAC"), el("dd", { class: "mono" }, d.mac),
+      el("dt", {}, "Имя в сети"), el("dd", {}, d.hostname || "—"),
+      el("dt", {}, "Впервые"), el("dd", {}, fmtTime(d.first_seen)),
+      el("dt", {}, "Последний раз"), el("dd", {}, fmtTime(d.last_seen))));
+
+  // 5. имя и иконка
+  const alias = el("input", { id: "d-alias", type: "text", value: d.alias || "", placeholder: d.hostname || "имя", maxlength: 60, autocomplete: "off", "data-k": "alias" });
+  const icon = el("select", { id: "d-icon", "data-k": "icon" },
+    el("option", { value: "" }, `Авто (${ICON_NAMES[d.icon_auto] || ICON_NAMES.unknown})`),
+    ...state.icons.map((k) => el("option", { value: k, selected: d.icon === k }, `${EMOJI[k] || ""} ${ICON_NAMES[k] || k}`)));
+  const save = btn("Сохранить", "secondary", (b) => act("/api/device", { mac, alias: alias.value, icon: icon.value }, "Сохранено", b), { k: "save" });
+  alias.addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); save.click(); } });
+  const nameSec = sec("Имя и иконка", field("d-alias", "Имя", alias), field("d-icon", "Иконка", icon), el("div", { class: "actions end" }, save));
+
+  // 6. лимит скорости (Мбит/с в поле ↔ кбит/с в API, ×1000)
+  const mbit = (k) => (k ? comma(String(k / 1000)) : "");
+  const limDown = el("input", { id: "d-lim-down", type: "text", inputmode: "decimal", class: "in-num", value: mbit(d.limit_down), placeholder: "∞", "aria-label": "Лимит загрузки ↓, Мбит/с", "data-k": "lim-down" });
+  const limUp = el("input", { id: "d-lim-up", type: "text", inputmode: "decimal", class: "in-num", value: mbit(d.limit_up), placeholder: "∞", "aria-label": "Лимит отдачи ↑, Мбит/с", "data-k": "lim-up" });
+  const toKbps = (inp) => {
+    const v = inp.value.trim().replace(",", ".");
+    if (!v) return null;
+    const n = Number(v);
+    // 0 не принимаем: без лимита — пустое поле, а «0» выглядел бы как лимит, которого нет
+    if (!Number.isFinite(n) || n <= 0) { inp.classList.add("invalid"); throw new Error("Лимит — число Мбит/с больше нуля, например 5 или 2,5. Без лимита — оставьте поле пустым"); }
+    return Math.round(n * 1000);
+  };
+  for (const inp of [limDown, limUp]) inp.addEventListener("input", () => inp.classList.remove("invalid"));
+  const applyLim = btn("Применить", "secondary", (b) => {
+    let body;
+    try { body = { mac, down_kbps: toKbps(limDown), up_kbps: toKbps(limUp) }; }
+    catch (e) { msg(e.message, false); return; }
+    act("/api/limit", body, "Лимит применён", b);
+  }, { k: "lim-apply" });
+  const limSec = sec("Лимит скорости",
+    el("div", { class: "lim-row" },
+      el("label", { for: "d-lim-down" }, "↓"), limDown,
+      el("label", { for: "d-lim-up" }, "↑"), limUp,
+      el("span", { class: "muted" }, "Мбит/с")),
+    el("div", { class: "actions" }, applyLim,
+      d.limit_down || d.limit_up
+        ? btn("Снять", "ghost", (b) => act("/api/limit", { mac, down_kbps: null, up_kbps: null }, "Лимит снят", b), { k: "lim-clear" })
+        : null));
+
+  // 7. доступ
+  const accSec = sec("Доступ",
+    blocked
+      ? el("div", { class: "plate plate-danger" }, el("span", {}, "⛔ Устройство без интернета"),
+        btn("Разблокировать", "primary", (b) => act("/api/block", { mac, blocked: false }, "Разблокировано", b), { k: "unblock" }))
+      : btn("⛔ Заблокировать", "danger-soft", (b) => {
+        if (confirm(`Отключить «${d.name}» от интернета?`)) act("/api/block", { mac, blocked: true }, "Заблокировано", b);
+      }, { k: "block", size: "l", cls: "btn-block" }),
+    d.sched_block ? el("div", {}, el("span", { class: "badge badge-danger" }, "⏰ сейчас действует расписание")) : null);
+
+  // 8. расписание «без интернета»
+  const schedList = el("ul", { class: "sched-list" }, el("li", { class: "muted" }, "Загрузка…"));
+  const dayBoxes = DAYS.map((n, i) => el("input", { type: "checkbox", class: "sr-only", value: i, checked: true, "aria-label": DAYS_FULL[i], "data-k": `day-${i}` }));
+  const sStart = el("input", { id: "d-s-start", type: "time", class: "in-time", value: "23:00", "data-k": "s-start" });
+  const sEnd = el("input", { id: "d-s-end", type: "time", class: "in-time", value: "07:00", "data-k": "s-end" });
+  const schedSec = sec("Расписание «без интернета»", schedList,
+    el("div", { class: "sched-form" },
+      el("div", { class: "days", role: "group", "aria-label": "Дни недели" },
+        ...DAYS.map((n, i) => el("label", { class: "day" }, dayBoxes[i], el("span", { "aria-hidden": "true" }, n)))),
+      el("div", { class: "sched-times" },
+        el("label", { for: "d-s-start" }, "с"), sStart, el("label", { for: "d-s-end" }, "до"), sEnd,
+        btn("Добавить", "secondary", (b) => {
+          const days = dayBoxes.filter((x) => x.checked).map((x) => x.value).join("");
+          if (!days) { msg("Отметьте хотя бы один день", false); return; }
+          act("/api/schedules", { mac, days, start: sStart.value, end: sEnd.value }, "Расписание добавлено", b);
+        }, { k: "sched-add" }))));
+
+  // 9. трафик
+  const chartWrap = el("div", { class: "chart-wrap" });
+  const seg = el("div", { class: "seg seg-chart", role: "radiogroup", "aria-label": "Период графика" },
+    el("button", { type: "button", role: "radio", "data-hours": "24", "data-k": "h24" }, "24 часа"),
+    el("button", { type: "button", role: "radio", "data-hours": "168", "data-k": "h168" }, "7 дней"));
+  setRadio(seg, "hours", String(chartHours));
+  initRadioGroup(seg, (b) => {
+    const h = Number(b.dataset.hours);
+    if (h === chartHours) return;
+    chartHours = h;
+    setRadio(seg, "hours", String(h));
+    loadChart(mac, chartWrap);
+  });
+  const trafficSec = el("section", { class: "dsec" },
+    el("div", { class: "dsec-head" }, el("h3", { class: "dsec-title" }, "Трафик"), seg),
+    el("div", { class: "legend-row", "aria-hidden": "true" },
+      el("span", {}, el("i", { class: "lg-down" }), "↓ загрузка"), el("span", {}, el("i", { class: "lg-up" }), "↑ отдача")),
+    chartWrap);
+
+  box.replaceChildren(head, el("div", { class: "detail-body" },
+    fresh, tiles, info, nameSec, limSec, accSec, schedSec, trafficSec,
+    el("div", { class: "msg", role: "status" })));
+  box.hidden = false;
+  syncDetailMode();
+  box.scrollTop = scroll;
   updateDetailLive();
-  loadSchedules(d.mac, schedList);
-  loadChart(d.mac, chart);
+  loadSchedules(mac, schedList);
+  loadChart(mac, chartWrap);
+  if (hadFocus) {
+    const t = focusKey && [...box.querySelectorAll("[data-k]")].find((e) => e.dataset.k === focusKey);
+    if (t && t.tabIndex >= 0 && !t.disabled) t.focus({ preventScroll: true });
+    else box.querySelector(".detail-close").focus({ preventScroll: true });
+  }
 }
 
 function updateDetailLive() {
   const d = device();
   if (!d || !$("live")) return;
-  $("live").textContent = d.online ? `↓ ${fmtRate(d.down_bps)}   ↑ ${fmtRate(d.up_bps)}` : "офлайн";
-  $("today").textContent = `↓ ${fmtBytes(d.today_down)}   ↑ ${fmtBytes(d.today_up)}`;
+  const lines = (box, arr) => {
+    const sig = arr.join("\n");
+    if (box.dataset.sig === sig) return;
+    box.dataset.sig = sig;
+    box.replaceChildren(...arr.map((t) => el("div", {}, t)));
+  };
+  lines($("live"), d.online ? [`↓ ${fmtRate(d.down_bps)}`, `↑ ${fmtRate(d.up_bps)}`] : ["офлайн"]);
+  lines($("today"), [`↓ ${fmtBytes(d.today_down)}`, `↑ ${fmtBytes(d.today_up)}`]);
+  const st = $("detail-status");
+  st.className = `dstatus ${d.online ? "on" : "off"}`;
+  setText(st, d.online ? "● в сети" : "○ офлайн");
 }
 
 async function loadSchedules(mac, ul) {
-  const list = await api(`/api/schedules?mac=${encodeURIComponent(mac)}`);
-  ul.replaceChildren(...(list.length ? list.map((s) => el("li", {},
-    el("span", {}, `${[...s.days].map((i) => DAYS[i]).join(", ")}: ${s.start}–${s.end}`),
-    el("button", { type: "button", onclick: () => act("/api/schedules/delete", { id: s.id }, "Расписание удалено") }, "Удалить")))
-    : [el("li", { class: "muted" }, "нет")]));
+  let list;
+  try { list = await api(`/api/schedules?mac=${encodeURIComponent(mac)}`); }
+  catch (e) { ul.replaceChildren(el("li", { class: "muted" }, "Не удалось загрузить расписание")); return; }
+  ul.replaceChildren(...(list.length ? list.map((s) => {
+    const text = `${fmtDays(s.days)} · ${s.start}–${s.end}`;
+    return el("li", { class: "sched-item" },
+      el("span", { class: "num" }, text),
+      btn("Удалить", "ghost", (b) => act("/api/schedules/delete", { id: s.id }, "Расписание удалено", b),
+        { size: "s", label: `Удалить правило: ${text}` }));
+  }) : [el("li", { class: "muted" }, "Правил нет")]));
 }
 
-async function loadChart(mac, chart) {
-  const rows = await api(`/api/usage?mac=${encodeURIComponent(mac)}&hours=${chartHours}`);
+let chartReq = 0;
+async function loadChart(mac, wrap) {
+  const req = String(++chartReq);
+  wrap.dataset.req = req;
+  wrap.setAttribute("aria-busy", "true");
+  wrap.replaceChildren(el("div", { class: "sk chart-sk", "aria-hidden": "true" }));
+  const hours = chartHours;
+  let rows;
+  try { rows = await api(`/api/usage?mac=${encodeURIComponent(mac)}&hours=${hours}`); }
+  catch (e) {
+    if (wrap.dataset.req === req) { wrap.removeAttribute("aria-busy"); wrap.replaceChildren(el("div", { class: "chart-empty" }, "Не удалось загрузить график")); }
+    return;
+  }
+  if (wrap.dataset.req !== req) return;
+  wrap.removeAttribute("aria-busy");
   // по часам (24ч) или по дням (7 дней)
-  const step = chartHours === 24 ? 3600 : 86400;
+  const step = hours === 24 ? 3600 : 86400;
   const now = Date.now() / 1000;
-  const n = chartHours === 24 ? 24 : 7;
-  const start = chartHours === 24
+  const n = hours === 24 ? 24 : 7;
+  const start = hours === 24
     ? Math.floor(now / 3600) * 3600 - 23 * 3600
     : new Date(new Date().setHours(0, 0, 0, 0)).getTime() / 1000 - 6 * 86400;
   const buckets = Array.from({ length: n }, (_, i) => ({ t: start + i * step, d: 0, u: 0 }));
@@ -432,26 +1621,86 @@ async function loadChart(mac, chart) {
     const i = Math.floor((r.hour - start) / step);
     if (i >= 0 && i < n) { buckets[i].d += r.down_bytes; buckets[i].u += r.up_bytes; }
   }
+  const total = buckets.reduce((s, b) => s + b.d + b.u, 0);
+  if (!total) { wrap.replaceChildren(el("div", { class: "chart-empty" }, "Нет данных за этот период")); return; }
   const max = Math.max(1, ...buckets.map((b) => b.d + b.u));
-  const w = 400 / n;
-  const items = [];
+  const TOP = 18, BOT = 118, H = BOT - TOP;
+  const slot = 400 / n, bw = slot * 0.75;
+  const chart = svg("svg", { class: "chart", viewBox: "0 0 400 140", role: "group", tabindex: 0,
+    "aria-label": `График трафика за ${hours === 24 ? "24 часа" : "7 дней"}, максимум ${fmtBytes(max)}. Стрелки — по столбцам.` });
+  for (const y of [TOP, TOP + H / 2, BOT]) chart.append(svg("line", { class: "grid", x1: 0, x2: 400, y1: y, y2: y }));
+  const bars = [];
   buckets.forEach((b, i) => {
-    const hd = (b.d / max) * 95, hu = (b.u / max) * 95;
-    const x = i * w + 1;
-    const label = chartHours === 24 ? new Date(b.t * 1000).getHours() : DAYS[(new Date(b.t * 1000).getDay() + 6) % 7];
-    items.push(svg("rect", { class: "d", x, y: 105 - hd, width: w - 2, height: hd },
-      svg("title", {}, `${label}: ↓ ${fmtBytes(b.d)}, ↑ ${fmtBytes(b.u)}`)));
-    items.push(svg("rect", { class: "u", x, y: 105 - hd - hu, width: w - 2, height: hu }));
-    if (chartHours !== 24 || i % 3 === 0) items.push(svg("text", { x: x + (w - 2) / 2, y: 117, "text-anchor": "middle" }, label));
+    const hd = (b.d / max) * H, hu = (b.u / max) * H;
+    const x = i * slot + slot * 0.125;
+    const date = new Date(b.t * 1000);
+    const label = hours === 24 ? String(date.getHours()) : DAYS[(date.getDay() + 6) % 7];
+    const tip = `${hours === 24 ? `${label}:00` : label}: ↓ ${fmtBytes(b.d)}, ↑ ${fmtBytes(b.u)}`;
+    const g = svg("g", { class: "bar", tabindex: -1, role: "img", "aria-label": tip },
+      svg("title", {}, tip),
+      svg("rect", { class: "hit", x: f1(i * slot), y: TOP, width: f1(slot), height: H }),
+      svg("rect", { class: "d", x: f1(x), y: f1(BOT - hd), width: f1(bw), height: f1(hd), rx: hu > 0.5 ? 0 : Math.min(2, hd / 2) }),
+      hu > 0 ? svg("rect", { class: "u", x: f1(x), y: f1(BOT - hd - hu), width: f1(bw), height: f1(hu), rx: Math.min(2, hu / 2) }) : null);
+    bars.push(g);
+    chart.append(g);
+    if (hours !== 24 || i % 3 === 0) chart.append(svg("text", { class: "axis", x: f1(x + bw / 2), y: 133, "text-anchor": "middle" }, label));
   });
-  items.push(svg("text", { x: 398, y: 9, "text-anchor": "end" }, `макс. ${fmtBytes(max)}`));
-  chart.replaceChildren(...items);
+  chart.append(svg("text", { class: "axis", x: 398, y: 11, "text-anchor": "end" }, `макс. ${fmtBytes(max)}`));
+  chart.addEventListener("keydown", (ev) => {
+    if (ev.key !== "ArrowLeft" && ev.key !== "ArrowRight" && ev.key !== "Home" && ev.key !== "End") return;
+    ev.preventDefault();
+    let i = bars.indexOf(document.activeElement);
+    if (ev.key === "Home") i = 0;
+    else if (ev.key === "End") i = bars.length - 1;
+    else if (i < 0) i = ev.key === "ArrowLeft" ? bars.length - 1 : 0;
+    else i = Math.max(0, Math.min(bars.length - 1, i + (ev.key === "ArrowLeft" ? -1 : 1)));
+    bars[i].focus();
+  });
+  wrap.replaceChildren(chart);
 }
 
+// ---------- клавиатура: Esc и ловушка фокуса ----------
+document.addEventListener("keydown", (ev) => {
+  if (ev.key === "Tab") {
+    let trap = null;
+    if (!$("login").hidden) trap = $("login-form");
+    else if (!$("pin-change").hidden) trap = $("pin-form");
+    else if (!$("detail").hidden && !mqDesktop.matches) trap = $("detail");
+    if (trap) trapTab(trap, ev);
+    return;
+  }
+  if (ev.key !== "Escape") return;
+  if (!menu.hidden) { closeMenu(true); return; }
+  if (!$("login").hidden) return;
+  if (!$("pin-change").hidden) { closePinChange(); return; }
+  if (!$("detail").hidden) { closeDetail(); return; }
+  if ($("map-legend").classList.contains("open")) { toggleLegend(false); $("legend-btn").focus(); return; }
+  if (mapFull) { setMapFull(false); $("map-full").focus(); }
+});
+
+onMq(mqPhone, () => {
+  placeSummary();
+  if (!mqPhone.matches) { if (mapFull) setMapFull(false); toggleLegend(false); }
+  syncDetailMode();
+});
+onMq(mqDesktop, syncDetailMode);
+
 // ---------- запуск ----------
-$("show-offline").addEventListener("change", render);
-$("alert-ok").addEventListener("click", async () => {
-  if (confirm("Отметить все новые устройства как знакомые?")) { await api("/api/known_all", {}); refresh(); }
+$("alert-ok").addEventListener("click", async (ev) => {
+  const b = ev.currentTarget;
+  if (!confirm("Отметить все новые устройства как знакомые?")) return;
+  setBusy(b, true);
+  try {
+    await api("/api/known_all", {});
+    toast("Все устройства отмечены как знакомые");
+    await refresh(true);
+    // баннер вместе с кнопкой скрылся — перевести фокус на список, а не потерять его
+    if ($("alert").hidden) { const s = $("sec-devices"); if (!s.hasAttribute("tabindex")) s.setAttribute("tabindex", "-1"); s.focus(); }
+  } catch (e) {
+    if (e.status !== 401) toast(e.message, "err");
+  } finally {
+    setBusy(b, false);
+  }
 });
 refresh();
 setInterval(refresh, 3000);
