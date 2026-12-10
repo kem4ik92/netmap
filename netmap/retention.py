@@ -5,7 +5,7 @@
   и график «7 дней» продолжают работать без изменений.
 - Журнал событий старше EVENTS_DAYS удаляется.
 - Устройства, которых не было в сети DEVICE_DAYS, удаляются, если пользователь
-  ничего для них не настраивал (имя, иконка, лимит, блокировка, расписание).
+  ничего для них не настраивал (отметка «Это моё», имя, иконка, лимит, блокировка, расписание).
 """
 import time
 from datetime import datetime, timedelta
@@ -53,6 +53,7 @@ def cleanup(db: DB, now: float | None = None) -> dict:
 
         stats["devices"] = conn.execute(
             "DELETE FROM devices WHERE online = 0 AND last_seen < ?"
+            " AND known = 0"  # «Это моё» — тоже защищает от удаления
             " AND alias IS NULL AND icon IS NULL AND blocked = 0 AND sched_block = 0"
             " AND limit_down IS NULL AND limit_up IS NULL"
             " AND mac NOT IN (SELECT mac FROM schedules)",

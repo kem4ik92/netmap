@@ -74,10 +74,10 @@ class RetentionTest(unittest.TestCase):
     def test_devices_deleted_only_without_settings(self):
         old = ts(2026, 8, 1)
         ins = lambda mac, **kw: self.db.exec(
-            "INSERT INTO devices (mac, hostname, online, last_seen, alias, blocked, limit_down)"
-            " VALUES (?,?,?,?,?,?,?)",
+            "INSERT INTO devices (mac, hostname, online, last_seen, alias, blocked, limit_down, known)"
+            " VALUES (?,?,?,?,?,?,?,?)",
             (mac, "x", kw.get("online", 0), kw.get("last_seen", old), kw.get("alias"),
-             kw.get("blocked", 0), kw.get("limit_down")))
+             kw.get("blocked", 0), kw.get("limit_down"), kw.get("known", 0)))
         ins("00:00:00:00:00:01")                          # гость — удалить
         ins("00:00:00:00:00:02", alias="Дача")            # своё имя — оставить
         ins("00:00:00:00:00:03", blocked=1)               # заблокирован — оставить
@@ -86,13 +86,15 @@ class RetentionTest(unittest.TestCase):
         ins("00:00:00:00:00:06")
         self.db.exec("INSERT INTO schedules (mac, days, start, end) VALUES (?,?,?,?)",
                      ("00:00:00:00:00:06", "0", "23:00", "07:00"))   # расписание — оставить
+        ins("00:00:00:00:00:07", known=1)                 # «Это моё» — оставить
         self.add("00:00:00:00:00:01", ts(2026, 12, 1, 10), 5)
 
         stats = cleanup(self.db, NOW)
         self.assertEqual(stats["devices"], 1)
         left = {r["mac"] for r in self.db.query("SELECT mac FROM devices")}
         self.assertNotIn("00:00:00:00:00:01", left)
-        self.assertEqual(len(left), 5)
+        self.assertIn("00:00:00:00:00:07", left)
+        self.assertEqual(len(left), 6)
         # история трафика удалённого устройства сохраняется
         self.assertEqual(len(self.usage("00:00:00:00:00:01")), 1)
 
