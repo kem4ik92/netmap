@@ -1,0 +1,11 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "netmap-mock",
+      "runtimeExecutable": "python",
+      "runtimeArgs": ["-m", "netmap", "--mock", "--port", "8080"],
+      "port": 8080
+    }
+  ]
+}

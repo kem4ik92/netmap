@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetMap — карта домашней сети</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <h1>NetMap</h1>
+  <div id="summary" class="summary"></div>
+  <div id="status" class="status"></div>
+</header>
+
+<div id="alert" class="alert" hidden>
+  <span id="alert-text"></span>
+  <button id="alert-ok" type="button">Все знакомые</button>
+</div>
+
+<main>
+  <section class="map-wrap">
+    <div class="map-tools">
+      <label><input type="checkbox" id="show-offline"> показывать офлайн</label>
+      <span class="legend"><i class="l-lan"></i>Кабель <i class="l-w24"></i>Wi‑Fi 2.4 <i class="l-w5"></i>Wi‑Fi 5</span>
+    </div>
+    <svg id="map" viewBox="-500 -380 1000 760" role="img" aria-label="Карта сети"></svg>
+  </section>
+
+  <aside class="side">
+    <div id="detail" class="detail" hidden></div>
+    <h2>Устройства</h2>
+    <table class="devices">
+      <thead><tr><th></th><th>Имя</th><th>Связь</th><th>↓ сейчас</th><th>↑ сейчас</th><th>Сегодня</th></tr></thead>
+      <tbody id="dev-rows"></tbody>
+    </table>
+    <h2>События</h2>
+    <ul id="events" class="events"></ul>
+  </aside>
+</main>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

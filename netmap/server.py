@@ -1,0 +1,234 @@
+"""HTTP-сервер: веб-панель и JSON API. Только стандартная библиотека."""
+import json
+import logging
+import re
+import time
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .collector import Collector
+from .db import DB
+from .icons import ICONS, guess_icon
+
+log = logging.getLogger("netmap.server")
+STATIC = Path(__file__).parent / "static"
+MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
+TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+CTYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
+          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, msg: str):
+        super().__init__(msg)
+        self.status = status
+
+
+class App:
+    """Логика API, отделённая от HTTP — удобно тестировать."""
+
+    def __init__(self, db: DB, collector: Collector):
+        self.db = db
+        self.collector = collector
+
+    @property
+    def router(self):
+        return self.collector.router
+
+    # ---------- чтение ----------
+    def state(self) -> dict:
+        midnight = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        today = {r["mac"]: r for r in self.db.query(
+            "SELECT mac, SUM(down_bytes) d, SUM(up_bytes) u FROM usage WHERE hour >= ? GROUP BY mac",
+            (int(midnight // 3600 * 3600),))}
+        devices = []
+        for d in self.db.query("SELECT * FROM devices ORDER BY online DESC, down_bps DESC"):
+            t = today.get(d["mac"], {})
+            d["today_down"] = t.get("d") or 0
+            d["today_up"] = t.get("u") or 0
+            d["icon_auto"] = guess_icon(d["hostname"])
+            d["name"] = d["alias"] or d["hostname"] or d["mac"]
+            devices.append(d)
+        events = self.db.query("SELECT * FROM events ORDER BY id DESC LIMIT 100")
+        return {"router": self.router.name, "error": self.collector.last_error,
+                "now": time.time(), "devices": devices, "events": events, "icons": ICONS}
+
+    def usage(self, mac: str, hours: int) -> list[dict]:
+        self._device(mac)
+        hours = max(1, min(hours, 24 * 62))
+        since = int((time.time() - hours * 3600) // 3600 * 3600)
+        return self.db.query("SELECT hour, down_bytes, up_bytes FROM usage WHERE mac=? AND hour>=? ORDER BY hour",
+                             (mac, since))
+
+    def schedules(self, mac: str | None) -> list[dict]:
+        if mac:
+            return self.db.query("SELECT * FROM schedules WHERE mac=? ORDER BY id", (mac,))
+        return self.db.query("SELECT * FROM schedules ORDER BY id")
+
+    # ---------- изменения ----------
+    def update_device(self, b: dict) -> dict:
+        mac = self._device(b.get("mac"))["mac"]
+        if "alias" in b:
+            alias = (b["alias"] or "").strip()[:60] or None
+            self.db.exec("UPDATE devices SET alias=? WHERE mac=?", (alias, mac))
+        if "icon" in b:
+            icon = b["icon"] or None
+            if icon is not None and icon not in ICONS:
+                raise ApiError(400, "неизвестная иконка")
+            self.db.exec("UPDATE devices SET icon=? WHERE mac=?", (icon, mac))
+        if "known" in b:
+            self.db.exec("UPDATE devices SET known=? WHERE mac=?", (1 if b["known"] else 0, mac))
+        return {"ok": True}
+
+    def mark_all_known(self) -> dict:
+        self.db.exec("UPDATE devices SET known=1")
+        return {"ok": True}
+
+    def set_limit(self, b: dict) -> dict:
+        mac = self._device(b.get("mac"))["mac"]
+        down = _opt_int(b.get("down_kbps"))
+        up = _opt_int(b.get("up_kbps"))
+        self._router_call(lambda: self.router.set_limit(mac, down, up))
+        self.db.exec("UPDATE devices SET limit_down=?, limit_up=? WHERE mac=?", (down, up, mac))
+        txt = "ограничение снято" if down is None and up is None else \
+            f"ограничение: ↓ {down or '∞'} / ↑ {up or '∞'} кбит/с"
+        self.db.event(time.time(), mac, "action", txt)
+        return {"ok": True}
+
+    def set_block(self, b: dict) -> dict:
+        d = self._device(b.get("mac"))
+        blocked = bool(b.get("blocked"))
+        self._router_call(lambda: self.router.set_blocked(d["mac"], blocked or bool(d["sched_block"])))
+        self.db.exec("UPDATE devices SET blocked=? WHERE mac=?", (int(blocked), d["mac"]))
+        if blocked:  # не ждать следующего опроса роутера
+            self.db.exec("UPDATE devices SET down_bps=0, up_bps=0 WHERE mac=?", (d["mac"],))
+        self.db.event(time.time(), d["mac"], "action", "заблокировано вручную" if blocked else "разблокировано")
+        return {"ok": True}
+
+    def add_schedule(self, b: dict) -> dict:
+        mac = self._device(b.get("mac"))["mac"]
+        days = "".join(sorted(set(c for c in str(b.get("days", "")) if c in "0123456")))
+        start, end = b.get("start", ""), b.get("end", "")
+        if not days or not TIME_RE.match(start) or not TIME_RE.match(end) or start == end:
+            raise ApiError(400, "укажите дни и время в формате ЧЧ:ММ (начало ≠ конец)")
+        sid = self.db.exec("INSERT INTO schedules (mac, days, start, end) VALUES (?,?,?,?)", (mac, days, start, end))
+        self.collector.apply_schedules(time.time())
+        return {"ok": True, "id": sid}
+
+    def delete_schedule(self, b: dict) -> dict:
+        self.db.exec("DELETE FROM schedules WHERE id=?", (_opt_int(b.get("id")),))
+        self.collector.apply_schedules(time.time())
+        return {"ok": True}
+
+    # ---------- помощники ----------
+    def _device(self, mac) -> dict:
+        mac = str(mac or "").upper()
+        if not MAC_RE.match(mac):
+            raise ApiError(400, "неверный MAC")
+        d = self.db.one("SELECT * FROM devices WHERE mac=?", (mac,))
+        if not d:
+            raise ApiError(404, "устройство не найдено")
+        return d
+
+    @staticmethod
+    def _router_call(fn):
+        try:
+            fn()
+        except NotImplementedError as e:
+            raise ApiError(501, str(e))
+        except Exception as e:
+            raise ApiError(502, f"роутер не выполнил команду: {e}")
+
+
+def _opt_int(v):
+    if v in (None, "", 0, "0"):
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise ApiError(400, f"ожидалось число: {v!r}")
+    if n < 0:
+        raise ApiError(400, "число должно быть положительным")
+    return n
+
+
+def make_handler(app: App):
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "NetMap"
+
+        def log_message(self, fmt, *args):
+            log.debug(fmt, *args)
+
+        def _send(self, status: int, body: bytes, ctype: str):
+            self.send_response(status)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _json(self, status: int, obj):
+            self._send(status, json.dumps(obj, ensure_ascii=False).encode(), "application/json; charset=utf-8")
+
+        def do_GET(self):
+            u = urlparse(self.path)
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                if u.path == "/":
+                    return self._static("index.html")
+                if u.path.startswith("/static/"):
+                    return self._static(u.path[len("/static/"):])
+                if u.path == "/api/state":
+                    return self._json(200, app.state())
+                if u.path == "/api/usage":
+                    return self._json(200, app.usage(q.get("mac", "").upper(), int(q.get("hours", 24))))
+                if u.path == "/api/schedules":
+                    return self._json(200, app.schedules(q.get("mac", "").upper() or None))
+                self._json(404, {"error": "не найдено"})
+            except ApiError as e:
+                self._json(e.status, {"error": str(e)})
+            except ValueError as e:
+                self._json(400, {"error": str(e)})
+
+        def do_POST(self):
+            # Защита от запросов с чужих сайтов: только JSON (браузер тогда делает
+            # CORS-preflight, который мы не разрешаем) и только с того же адреса.
+            if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self._json(415, {"error": "нужен application/json"})
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).netloc != self.headers.get("Host"):
+                return self._json(403, {"error": "чужой источник"})
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                routes = {
+                    "/api/device": app.update_device,
+                    "/api/known_all": lambda b: app.mark_all_known(),
+                    "/api/limit": app.set_limit,
+                    "/api/block": app.set_block,
+                    "/api/schedules": app.add_schedule,
+                    "/api/schedules/delete": app.delete_schedule,
+                }
+                fn = routes.get(urlparse(self.path).path)
+                if not fn:
+                    return self._json(404, {"error": "не найдено"})
+                self._json(200, fn(body if isinstance(body, dict) else {}))
+            except ApiError as e:
+                self._json(e.status, {"error": str(e)})
+            except json.JSONDecodeError:
+                self._json(400, {"error": "неверный JSON"})
+
+        def _static(self, name: str):
+            path = (STATIC / name).resolve()
+            if STATIC.resolve() not in path.parents or not path.is_file():
+                return self._json(404, {"error": "не найдено"})
+            self._send(200, path.read_bytes(), CTYPES.get(path.suffix, "application/octet-stream"))
+
+    return Handler
+
+
+def serve(app: App, host: str, port: int) -> ThreadingHTTPServer:
+    return ThreadingHTTPServer((host, port), make_handler(app))

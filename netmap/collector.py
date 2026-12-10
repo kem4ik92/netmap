@@ -1,0 +1,128 @@
+"""Фоновый сбор данных с роутера: устройства, онлайн/офлайн, трафик, расписания."""
+import logging
+import threading
+import time
+from datetime import datetime
+
+from .db import DB
+from .routers import Router
+
+log = logging.getLogger("netmap.collector")
+
+
+class Collector:
+    def __init__(self, db: DB, router: Router, interval: float = 5.0):
+        self.db = db
+        self.router = router
+        self.interval = interval
+        self._last_poll: float | None = None
+        self._stop = threading.Event()
+        self.last_error: str | None = None
+
+    # ---------- цикл ----------
+    def start(self) -> threading.Thread:
+        t = threading.Thread(target=self._run, name="collector", daemon=True)
+        t.start()
+        return t
+
+    def stop(self):
+        self._stop.set()
+
+    def _run(self):
+        while not self._stop.is_set():
+            try:
+                self.poll()
+                self.last_error = None
+            except Exception as e:  # роутер недоступен и т.п. — не падаем
+                if str(e) != self.last_error:
+                    log.warning("Ошибка опроса роутера: %s", e)
+                    self.db.event(time.time(), None, "error", f"Ошибка опроса роутера: {e}")
+                self.last_error = str(e)
+                self._last_poll = None
+            self._stop.wait(self.interval)
+
+    # ---------- один опрос ----------
+    def poll(self, now: float | None = None):
+        now = time.time() if now is None else now
+        devices = self.router.get_devices()
+
+        # Сколько секунд «покрывает» этот замер. Если ПК спал / программа не работала —
+        # не выдумываем трафик за пропуск: берём не больше 3 интервалов.
+        dt = 0.0 if self._last_poll is None else min(now - self._last_poll, self.interval * 3)
+        self._last_poll = now
+        hour = int(now // 3600 * 3600)
+
+        seen = set()
+        for d in devices:
+            seen.add(d.mac)
+            row = self.db.one("SELECT online FROM devices WHERE mac=?", (d.mac,))
+            if row is None:
+                self.db.exec(
+                    "INSERT INTO devices (mac, ip, hostname, conn, first_seen, last_seen, online, down_bps, up_bps)"
+                    " VALUES (?,?,?,?,?,?,1,?,?)",
+                    (d.mac, d.ip, d.hostname, d.conn, now, now, d.down_bps, d.up_bps))
+                self.db.event(now, d.mac, "new", f"Новое устройство: {d.hostname or d.mac} ({d.ip})")
+            else:
+                if not row["online"]:
+                    self.db.event(now, d.mac, "online", "в сети")
+                self.db.exec(
+                    "UPDATE devices SET ip=?, hostname=COALESCE(NULLIF(?, ''), hostname), conn=?,"
+                    " last_seen=?, online=1, down_bps=?, up_bps=? WHERE mac=?",
+                    (d.ip, d.hostname, d.conn, now, d.down_bps, d.up_bps, d.mac))
+            if dt > 0:
+                self.db.exec(
+                    "INSERT INTO usage (mac, hour, down_bytes, up_bytes) VALUES (?,?,?,?)"
+                    " ON CONFLICT(mac, hour) DO UPDATE SET"
+                    " down_bytes = down_bytes + excluded.down_bytes, up_bytes = up_bytes + excluded.up_bytes",
+                    (d.mac, hour, d.down_bps * dt, d.up_bps * dt))
+
+        for row in self.db.query("SELECT mac FROM devices WHERE online=1"):
+            if row["mac"] not in seen:
+                self.db.exec("UPDATE devices SET online=0, down_bps=0, up_bps=0 WHERE mac=?", (row["mac"],))
+                self.db.event(now, row["mac"], "offline", "вышло из сети")
+
+        self.apply_schedules(now)
+
+    # ---------- расписания ----------
+    def apply_schedules(self, now: float):
+        """Включает/снимает блокировку по расписанию. Работает, пока программа запущена."""
+        dt = datetime.fromtimestamp(now)
+        active: set[str] = set()
+        for s in self.db.query("SELECT * FROM schedules WHERE enabled=1"):
+            if schedule_active(s["days"], s["start"], s["end"], dt):
+                active.add(s["mac"])
+
+        for d in self.db.query("SELECT mac, blocked, sched_block FROM devices"):
+            want = 1 if d["mac"] in active else 0
+            if want == d["sched_block"]:
+                continue
+            try:
+                self.router.set_blocked(d["mac"], bool(want or d["blocked"]))
+                self.db.exec("UPDATE devices SET sched_block=? WHERE mac=?", (want, d["mac"]))
+                self.db.event(now, d["mac"], "action",
+                              "заблокировано по расписанию" if want else "расписание закончилось, доступ открыт")
+            except NotImplementedError as e:
+                if self.last_error != str(e):
+                    self.db.event(now, d["mac"], "error", str(e))
+
+
+def schedule_active(days: str, start: str, end: str, dt: datetime) -> bool:
+    """Действует ли расписание в момент dt. Поддерживает интервалы через полночь (23:00–07:00):
+    тогда утренняя часть относится к дню, в который интервал начался."""
+    cur = dt.hour * 60 + dt.minute
+    s = _minutes(start)
+    e = _minutes(end)
+    wd = dt.weekday()
+    if s <= e:
+        return str(wd) in days and s <= cur < e
+    # через полночь
+    if cur >= s:
+        return str(wd) in days
+    if cur < e:
+        return str((wd - 1) % 7) in days
+    return False
+
+
+def _minutes(hhmm: str) -> int:
+    h, m = hhmm.split(":")
+    return int(h) * 60 + int(m)
