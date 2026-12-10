@@ -35,8 +35,13 @@ def main():
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     kind = "mock" if a.mock else os.environ.get("ROUTER_TYPE", "xiaomi")
-    router = make_router(kind, host=os.environ.get("ROUTER_HOST", "192.168.31.1"),
-                         password=os.environ.get("ROUTER_PASSWORD", ""))
+    try:
+        router = make_router(kind, host=os.environ.get("ROUTER_HOST", "192.168.31.1"),
+                             password=os.environ.get("ROUTER_PASSWORD", ""))
+    except Exception as e:  # нет пароля, неизвестный тип роутера и т.п.
+        p.exit(2, f"Ошибка настройки: {e}\n"
+                  "Скопируйте .env.example в .env и заполните его (см. README.md),\n"
+                  "или запустите тестовый режим: python -m netmap --mock\n")
     # Отдельная база для mock, чтобы тестовые данные не смешались с настоящими
     db = DB(a.db or ROOT / "data" / ("mock.db" if kind == "mock" else "netmap.db"))
     collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)))
