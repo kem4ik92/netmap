@@ -77,7 +77,8 @@ function showLogin() {
   state = null;
   selected = null;
   // убрать с страницы все данные о сети, а не только закрыть их экраном входа
-  for (const id of ["dev-rows", "events", "map", "summary", "detail"]) $(id).replaceChildren();
+  for (const id of ["dev-rows", "events", "map", "summary", "detail", "month-rows", "month-sel", "month-total", "month-note"]) $(id).replaceChildren();
+  monthLoadedAt = 0;
   $("detail").hidden = true;
   $("alert").hidden = true;
   $("logout").hidden = true;
@@ -115,6 +116,7 @@ async function refresh() {
     state = await api("/api/state");
     $("logout").hidden = !state.auth;
     render();
+    if (Date.now() - monthLoadedAt > 15000) loadMonth();   // итог за месяц меняется медленно
   } catch (e) {
     if (e.status === 401) return;
     $("status").className = "status err";
@@ -220,6 +222,56 @@ function renderEvents() {
   $("events").replaceChildren(...state.events.slice(0, 40).map((e) => el("li", { class: e.kind },
     `${fmtTime(e.ts)}  `, e.mac ? el("b", {}, byMac[e.mac] || e.mac) : null, e.mac ? " — " : "", e.text)));
 }
+
+// ---------- итог за месяц ----------
+let monthLoadedAt = 0;
+
+function monthTitle(ym) {
+  const [y, m] = ym.split("-").map(Number);
+  const s = new Date(y, m - 1, 1).toLocaleString("ru-RU", { month: "long" });
+  return `${s[0].toUpperCase()}${s.slice(1)} ${y}`;
+}
+
+async function loadMonth() {
+  monthLoadedAt = Date.now();
+  const sel = $("month-sel");
+  let m;
+  try {
+    m = await api(`/api/month${sel.value ? `?month=${encodeURIComponent(sel.value)}` : ""}`);
+  } catch (e) {
+    return;   // 401 обработан в api(); остальное — попробуем при следующем обновлении
+  }
+  // список месяцев перестраиваем, только если он изменился (чтобы не сбить выбор)
+  const opts = [...sel.options].map((o) => o.value).join();
+  if (opts !== m.months.join()) {
+    sel.replaceChildren(...m.months.map((ym) => el("option", { value: ym, selected: ym === m.month }, monthTitle(ym))));
+  }
+
+  const total = m.total_down + m.total_up;
+  $("month-total").replaceChildren("Всего ", el("b", {}, fmtBytes(total)),
+    `  (↓ ${fmtBytes(m.total_down)}, ↑ ${fmtBytes(m.total_up)})`);
+
+  const note = $("month-note");
+  const expected = m.days_so_far;
+  note.className = `month-note${m.days_with_data < expected ? " warn" : ""}`;
+  note.textContent = m.days_with_data === 0
+    ? "За этот месяц данных нет."
+    : `Данные есть за ${m.days_with_data} из ${expected} ${m.current ? "прошедших дней месяца" : "дней"}.` +
+      (m.days_with_data < expected ? " В остальные дни программа не работала — итог неполный." : "");
+
+  $("month-rows").replaceChildren(...m.devices.map((d) => el("tr", { onclick: () => select(d.mac) },
+    el("td", {}, EMOJI[d.icon] || EMOJI.unknown),
+    el("td", { class: "name", title: d.name }, d.name),
+    el("td", {}, fmtBytes(d.down)),
+    el("td", {}, fmtBytes(d.up)),
+    el("td", {}, el("b", {}, fmtBytes(d.down + d.up))),
+    el("td", {}, el("span", { class: "share" },
+      el("span", { class: "bar" }, el("i", { style: `width:${(d.share * 100).toFixed(1)}%` })),
+      `${(d.share * 100).toFixed(d.share < 0.1 ? 1 : 0)}%`)),
+  )));
+}
+
+$("month-sel").addEventListener("change", loadMonth);
 
 // ---------- карточка устройства ----------
 function select(mac) {

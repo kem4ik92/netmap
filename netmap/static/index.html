@@ -47,6 +47,16 @@
       <thead><tr><th></th><th>Имя</th><th>Связь</th><th>↓ сейчас</th><th>↑ сейчас</th><th>Сегодня</th></tr></thead>
       <tbody id="dev-rows"></tbody>
     </table>
+    <h2>Итог за месяц</h2>
+    <div class="month-head">
+      <select id="month-sel" aria-label="Месяц"></select>
+      <span id="month-total" class="month-total"></span>
+    </div>
+    <div id="month-note" class="month-note"></div>
+    <table class="devices month">
+      <thead><tr><th></th><th>Устройство</th><th>↓</th><th>↑</th><th>Всего</th><th>Доля</th></tr></thead>
+      <tbody id="month-rows"></tbody>
+    </table>
     <h2>События</h2>
     <ul id="events" class="events"></ul>
   </aside>

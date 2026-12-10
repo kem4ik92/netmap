@@ -84,6 +84,19 @@ table.devices { width: 100%; border-collapse: collapse; }
 .events li b { color: var(--text); font-weight: 500; }
 .events li.new b { color: #f0b429; } .events li.error { color: var(--bad); }
 
+/* итог за месяц */
+.month-head { display: flex; align-items: center; gap: 12px; }
+.month-total { color: var(--muted); }
+.month-total b { color: var(--text); }
+.month-note { color: var(--muted); font-size: 12px; margin: 6px 0; min-height: 15px; }
+.month-note.warn { color: #f0b429; }
+.share { display: flex; align-items: center; gap: 6px; }
+.devices.month td.name { max-width: 110px; }
+.devices td, .devices th { padding-left: 3px; padding-right: 3px; font-size: 13px; }
+.devices td.name { max-width: 130px; }
+.share .bar { height: 6px; width: 34px; background: #1d252e; border-radius: 3px; overflow: hidden; }
+.share .bar i { display: block; height: 100%; background: var(--w24); }
+
 /* вход по PIN */
 .login { position: fixed; inset: 0; background: var(--bg); display: flex; align-items: center; justify-content: center; z-index: 10; }
 .login-box { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 28px 32px; width: 300px; text-align: center; }

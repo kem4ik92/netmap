@@ -18,6 +18,7 @@ log = logging.getLogger("netmap.server")
 STATIC = Path(__file__).parent / "static"
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
+MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
 CTYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
           ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 
@@ -64,6 +65,66 @@ class App:
         since = int((time.time() - hours * 3600) // 3600 * 3600)
         return self.db.query("SELECT hour, down_bytes, up_bytes FROM usage WHERE mac=? AND hour>=? ORDER BY hour",
                              (mac, since))
+
+    def month(self, month: str | None, now: float | None = None) -> dict:
+        """Итог трафика за календарный месяц (по местному времени). month = 'ГГГГ-ММ'."""
+        today = datetime.fromtimestamp(time.time() if now is None else now)
+        if month:
+            m = MONTH_RE.match(month)
+            if not m:
+                raise ApiError(400, "месяц в формате ГГГГ-ММ")
+            year, mon = int(m.group(1)), int(m.group(2))
+        else:
+            year, mon = today.year, today.month
+        start_dt = datetime(year, mon, 1)
+        end_dt = datetime(year + (mon == 12), mon % 12 + 1, 1)
+        start, end = start_dt.timestamp(), end_dt.timestamp()
+
+        rows = self.db.query(
+            "SELECT u.mac, SUM(u.down_bytes) AS down, SUM(u.up_bytes) AS up,"
+            " d.alias, d.hostname, d.icon"
+            " FROM usage u LEFT JOIN devices d ON d.mac = u.mac"
+            " WHERE u.hour >= ? AND u.hour < ? GROUP BY u.mac", (start, end))
+        total_down = sum(r["down"] or 0 for r in rows)
+        total_up = sum(r["up"] or 0 for r in rows)
+        total = total_down + total_up
+        devices = []
+        for r in rows:
+            both = (r["down"] or 0) + (r["up"] or 0)
+            devices.append({
+                "mac": r["mac"], "name": r["alias"] or r["hostname"] or r["mac"],
+                "icon": r["icon"] or guess_icon(r["hostname"]),
+                "down": r["down"] or 0, "up": r["up"] or 0,
+                "share": both / total if total else 0,
+            })
+        devices.sort(key=lambda d: d["down"] + d["up"], reverse=True)
+
+        # За сколько дней месяца есть данные (ПК мог быть выключен)
+        hours = self.db.query("SELECT DISTINCT hour FROM usage WHERE hour >= ? AND hour < ?", (start, end))
+        days_with_data = len({datetime.fromtimestamp(h["hour"]).date() for h in hours})
+        days_in_month = (end_dt - start_dt).days
+        is_current = (year, mon) == (today.year, today.month)
+        days_so_far = today.day if is_current else days_in_month
+
+        return {
+            "month": f"{year:04d}-{mon:02d}", "current": is_current,
+            "total_down": total_down, "total_up": total_up,
+            "days_with_data": days_with_data, "days_in_month": days_in_month, "days_so_far": days_so_far,
+            "devices": devices, "months": self._months(today),
+        }
+
+    def _months(self, today: datetime) -> list[str]:
+        """Все месяцы от первого с данными до текущего, новые сверху."""
+        first = self.db.one("SELECT MIN(hour) AS h FROM usage")
+        if not first or first["h"] is None:
+            return [f"{today.year:04d}-{today.month:02d}"]
+        d = datetime.fromtimestamp(first["h"])
+        y, m = d.year, d.month
+        out = []
+        while (y, m) <= (today.year, today.month):
+            out.append(f"{y:04d}-{m:02d}")
+            y, m = y + (m == 12), m % 12 + 1
+        return out[::-1]
 
     def schedules(self, mac: str | None) -> list[dict]:
         if mac:
@@ -226,6 +287,8 @@ def make_handler(app: App):
                     return self._json(200, app.usage(q.get("mac", "").upper(), int(q.get("hours", 24))))
                 if u.path == "/api/schedules":
                     return self._json(200, app.schedules(q.get("mac", "").upper() or None))
+                if u.path == "/api/month":
+                    return self._json(200, app.month(q.get("month") or None))
                 self._json(404, {"error": "не найдено"})
             except ApiError as e:
                 self._json(e.status, {"error": str(e)})
