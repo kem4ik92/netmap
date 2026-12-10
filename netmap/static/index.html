@@ -11,8 +11,28 @@
   <h1>NetMap</h1>
   <div id="summary" class="summary"></div>
   <div id="status" class="status"></div>
+  <button id="pin-open" type="button" hidden>Сменить PIN</button>
   <button id="logout" type="button" hidden>Выйти</button>
 </header>
+
+<div id="pin-change" class="login" hidden>
+  <form id="pin-form" class="login-box" autocomplete="off">
+    <div class="login-icon">🔑</div>
+    <h2>Смена PIN-кода</h2>
+    <p>На других устройствах будет выполнен выход</p>
+    <input id="pin-cur" type="password" inputmode="numeric" maxlength="8" placeholder="текущий PIN"
+           autocomplete="current-password" aria-label="Текущий PIN" required>
+    <input id="pin-new" type="password" inputmode="numeric" pattern="\d{4,8}" maxlength="8" placeholder="новый PIN"
+           autocomplete="new-password" aria-label="Новый PIN" title="4–8 цифр" required>
+    <input id="pin-new2" type="password" inputmode="numeric" pattern="\d{4,8}" maxlength="8" placeholder="новый PIN ещё раз"
+           autocomplete="new-password" aria-label="Новый PIN ещё раз" required>
+    <div class="row-btns">
+      <button type="button" id="pin-cancel">Отмена</button>
+      <button type="submit" class="primary" id="pin-save">Сменить</button>
+    </div>
+    <div id="pin-msg" class="login-msg" role="alert"></div>
+  </form>
+</div>
 
 <div id="login" class="login" hidden>
   <form id="login-form" class="login-box" autocomplete="off">

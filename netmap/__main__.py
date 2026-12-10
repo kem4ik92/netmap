@@ -7,25 +7,30 @@ from pathlib import Path
 from .auth import Auth
 from .collector import Collector
 from .db import DB
+from .envfile import load_env, set_env_value
 from .routers import make_router
 from .server import App, serve
 
 ROOT = Path(__file__).resolve().parent.parent
+ENV_PATH = ROOT / ".env"
 
 
-def load_env(path: Path) -> None:
-    """Простейший разбор .env: KEY=VALUE, строки с # пропускаются."""
-    if not path.exists():
-        return
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            k, v = line.split("=", 1)
-            os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+def make_pin_saver(pin_in_file: bool):
+    """Как сохранять новый PIN. Возвращает предупреждение или None, если всё сохранено."""
+    def save(new_pin: str) -> str | None:
+        if not pin_in_file:
+            return ("PIN задан переменной окружения PANEL_PIN, а не в .env. Новый PIN действует "
+                    "до перезапуска программы — обновите переменную окружения.")
+        try:
+            set_env_value(ENV_PATH, "PANEL_PIN", new_pin)
+            return None
+        except OSError as e:
+            return f"Не удалось записать .env ({e}). Новый PIN действует до перезапуска программы."
+    return save
 
 
 def main():
-    load_env(ROOT / ".env")
+    from_file = load_env(ENV_PATH)
     p = argparse.ArgumentParser(prog="netmap", description="Карта домашней сети")
     p.add_argument("--mock", action="store_true", help="фейковый роутер (для разработки без домашней сети)")
     p.add_argument("--host", default="127.0.0.1",
@@ -57,7 +62,8 @@ def main():
     collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)))
     collector.start()
 
-    httpd = serve(App(db, collector, auth), a.host, a.port)
+    app = App(db, collector, auth, save_pin=make_pin_saver("PANEL_PIN" in from_file))
+    httpd = serve(app, a.host, a.port)
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
     logging.info("NetMap: роутер=%s, панель http://%s:%d, PIN %s  (Ctrl+C — выход)",
                  kind, shown, a.port, "включён" if auth.enabled else "не задан")

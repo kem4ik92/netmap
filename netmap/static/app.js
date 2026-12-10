@@ -82,6 +82,8 @@ function showLogin() {
   $("detail").hidden = true;
   $("alert").hidden = true;
   $("logout").hidden = true;
+  $("pin-open").hidden = true;
+  $("pin-change").hidden = true;
   $("login").hidden = false;
   $("pin").value = "";
   $("pin").focus();
@@ -104,6 +106,45 @@ $("login-form").addEventListener("submit", async (ev) => {
   }
 });
 
+// смена PIN
+function closePinChange() {
+  $("pin-change").hidden = true;
+  $("pin-form").reset();
+  $("pin-msg").textContent = "";
+  $("pin-save").hidden = false;
+  $("pin-cancel").textContent = "Отмена";
+}
+$("pin-open").addEventListener("click", () => {
+  closePinChange();
+  $("pin-change").hidden = false;
+  $("pin-cur").focus();
+});
+$("pin-cancel").addEventListener("click", closePinChange);
+$("pin-form").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const msg = $("pin-msg");
+  if ($("pin-new").value !== $("pin-new2").value) {
+    msg.className = "login-msg"; msg.textContent = "Новый PIN не совпадает с повтором";
+    $("pin-new2").select();
+    return;
+  }
+  $("pin-save").disabled = true;
+  try {
+    const r = await api("/api/pin", { current: $("pin-cur").value, new: $("pin-new").value });
+    msg.className = `login-msg ${r.warning ? "warn" : "ok"}`;
+    msg.textContent = r.warning ? `PIN изменён. ${r.warning}` : "PIN изменён и сохранён.";
+    $("pin-save").hidden = true;
+    $("pin-cancel").textContent = "Готово";
+    for (const id of ["pin-cur", "pin-new", "pin-new2"]) $(id).value = "";
+  } catch (e) {
+    msg.className = "login-msg";
+    msg.textContent = e.message;
+    $("pin-cur").select();
+  } finally {
+    $("pin-save").disabled = false;
+  }
+});
+
 $("logout").addEventListener("click", async () => {
   await api("/api/logout", {}).catch(() => {});
   showLogin();
@@ -115,6 +156,7 @@ async function refresh() {
   try {
     state = await api("/api/state");
     $("logout").hidden = !state.auth;
+    $("pin-open").hidden = !state.auth;
     render();
     if (Date.now() - monthLoadedAt > 15000) loadMonth();   // итог за месяц меняется медленно
   } catch (e) {

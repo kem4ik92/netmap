@@ -32,10 +32,12 @@ class ApiError(Exception):
 class App:
     """Логика API, отделённая от HTTP — удобно тестировать."""
 
-    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None):
+    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None, save_pin=None):
         self.db = db
         self.collector = collector
         self.auth = auth or Auth(None)
+        # save_pin(new) -> предупреждение или None; по умолчанию новый PIN живёт только в памяти
+        self.save_pin = save_pin or (lambda new: "Новый PIN действует до перезапуска программы.")
 
     @property
     def router(self):
@@ -267,6 +269,19 @@ def make_handler(app: App):
             cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
             self._json(200, {"ok": True}, {"Set-Cookie": cookie})
 
+        def _change_pin(self, body: dict):
+            ip = self.client_address[0]
+            try:
+                app.auth.change_pin(self._token(), ip, str(body.get("current", "")), str(body.get("new", "")))
+            except AuthError as e:
+                if e.status in (403, 429):
+                    app.db.event(time.time(), None, "error", f"Неверный текущий PIN при смене PIN с адреса {ip}")
+                return self._json(e.status, {"error": str(e)})
+            warning = app.save_pin(app.auth.pin)
+            app.db.event(time.time(), None, "action",
+                         f"PIN-код изменён с адреса {ip}; на других устройствах выполнен выход")
+            self._json(200, {"ok": True, "warning": warning})
+
         def _logout(self):
             app.auth.logout(self._token())
             self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
@@ -314,6 +329,8 @@ def make_handler(app: App):
                     return self._logout()
                 if self._need_pin():
                     return
+                if path == "/api/pin":
+                    return self._change_pin(body)
                 routes = {
                     "/api/device": app.update_device,
                     "/api/known_all": lambda b: app.mark_all_known(),
