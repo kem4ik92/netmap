@@ -58,6 +58,10 @@ class DB:
             self.conn.executescript(SCHEMA)
             self.conn.commit()
 
+    def close(self) -> None:
+        with self.lock:
+            self.conn.close()
+
     def query(self, sql: str, args=()) -> list[dict]:
         with self.lock:
             return [dict(r) for r in self.conn.execute(sql, args).fetchall()]

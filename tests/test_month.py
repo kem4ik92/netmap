@@ -18,6 +18,7 @@ def hour(*args) -> int:
 class MonthTest(unittest.TestCase):
     def setUp(self):
         self.db = DB(":memory:")
+        self.addCleanup(self.db.close)
         c = Collector(self.db, FakeRouter())
         c.poll(1.0)
         self.app = App(self.db, c)

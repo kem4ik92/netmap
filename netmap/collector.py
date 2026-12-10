@@ -5,9 +5,11 @@ import time
 from datetime import datetime
 
 from .db import DB
+from .retention import cleanup
 from .routers import Router
 
 log = logging.getLogger("netmap.collector")
+CLEANUP_EVERY = 6 * 3600   # секунд между чистками истории
 
 
 class Collector:
@@ -17,6 +19,7 @@ class Collector:
         self.interval = interval
         self._last_poll: float | None = None
         self._stop = threading.Event()
+        self._last_cleanup = 0.0
         self.last_error: str | None = None
 
     # ---------- цикл ----------
@@ -28,8 +31,20 @@ class Collector:
     def stop(self):
         self._stop.set()
 
+    def _maybe_cleanup(self):
+        """Чистка истории при запуске и затем раз в CLEANUP_EVERY секунд."""
+        now = time.time()
+        if now - self._last_cleanup < CLEANUP_EVERY:
+            return
+        self._last_cleanup = now
+        try:
+            cleanup(self.db, now)
+        except Exception as e:  # чистка не должна останавливать сбор данных
+            log.warning("Ошибка чистки истории: %s", e)
+
     def _run(self):
         while not self._stop.is_set():
+            self._maybe_cleanup()
             try:
                 self.poll()
                 self.last_error = None

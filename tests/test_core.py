@@ -29,6 +29,7 @@ class FakeRouter(Router):
 class CollectorTest(unittest.TestCase):
     def setUp(self):
         self.db = DB(":memory:")
+        self.addCleanup(self.db.close)
         self.r = FakeRouter()
         self.c = Collector(self.db, self.r, interval=5)
 
@@ -75,6 +76,7 @@ class ScheduleTest(unittest.TestCase):
 class AppTest(unittest.TestCase):
     def setUp(self):
         self.db = DB(":memory:")
+        self.addCleanup(self.db.close)
         self.r = FakeRouter()
         self.c = Collector(self.db, self.r)
         self.c.poll(1.0)

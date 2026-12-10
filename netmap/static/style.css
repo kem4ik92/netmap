@@ -82,7 +82,7 @@ table.devices { width: 100%; border-collapse: collapse; }
 .events { list-style: none; padding: 0; margin: 0; font-size: 12px; }
 .events li { padding: 4px 0; border-bottom: 1px solid #1d252e; color: var(--muted); }
 .events li b { color: var(--text); font-weight: 500; }
-.events li.new b { color: #f0b429; } .events li.error { color: var(--bad); }
+.events li.new b { color: #f0b429; } .events li.error { color: var(--bad); } .events li.info { color: #7fb6d9; }
 
 /* итог за месяц */
 .month-head { display: flex; align-items: center; gap: 12px; }

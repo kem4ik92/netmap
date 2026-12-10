@@ -67,7 +67,7 @@ class AuthLogicTest(unittest.TestCase):
 class AuthHttpTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        db = DB(":memory:")
+        db = cls.db = DB(":memory:")
         collector = Collector(db, FakeRouter())
         collector.poll(1.0)
         cls.httpd = serve(App(db, collector, Auth("4821")), "127.0.0.1", 0)
@@ -78,6 +78,7 @@ class AuthHttpTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.httpd.shutdown()
         cls.httpd.server_close()
+        cls.db.close()
 
     def req(self, path, body=None, cookie=None):
         data = None if body is None else json.dumps(body).encode()
