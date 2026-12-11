@@ -37,6 +37,7 @@ function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (k === "class") e.className = v;
+    else if (k === "style") e.style.cssText = v;   // через CSSOM: атрибут style= запрещён CSP
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else if (v === true) e.setAttribute(k, "");
     else if (v !== false && v != null) e.setAttribute(k, v);
@@ -47,7 +48,9 @@ function el(tag, attrs = {}, ...children) {
 function svg(tag, attrs = {}, ...children) {
   const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs)) {
-    if (k.startsWith("on")) e.addEventListener(k.slice(2), v); else e.setAttribute(k, v);
+    if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else if (k === "style") e.style.cssText = v;   // атрибут style= запрещён CSP
+    else e.setAttribute(k, v);
   }
   for (const c of children.flat()) if (c != null) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
@@ -97,21 +100,22 @@ function focusSafe(e) { if (e && e.isConnected && typeof e.focus === "function")
 const comma = (s) => String(s).replace(".", ",");
 function fmtRate(bytesPerSec) {
   const bits = (bytesPerSec || 0) * 8;
-  if (bits < 1e3) return `${bits.toFixed(0)} бит/с`;
-  if (bits < 1e6) return `${(bits / 1e3).toFixed(0)} Кбит/с`;
+  if (bits < 999.5) return `${bits.toFixed(0)} бит/с`;
+  if (bits < 999.5e3) return `${(bits / 1e3).toFixed(0)} Кбит/с`;
   return `${comma((bits / 1e6).toFixed(1))} Мбит/с`;
 }
 function fmtBytes(b) {
   b = b || 0;
-  if (b < 1024 ** 2) return `${(b / 1024).toFixed(0)} КБ`;
-  if (b < 1024 ** 3) return `${comma((b / 1024 ** 2).toFixed(1))} МБ`;
+  if (b < 1023.5 * 1024) return `${(b / 1024).toFixed(0)} КБ`;
+  if (b < 1023.95 * 1024 ** 2) return `${comma((b / 1024 ** 2).toFixed(1))} МБ`;
   return `${comma((b / 1024 ** 3).toFixed(2))} ГБ`;
 }
 function fmtTime(ts) {
   return new Date(ts * 1000).toLocaleString("ru-RU", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 }
 const fmtHM = (ms) => new Date(ms).toLocaleTimeString("ru-RU", { hour: "2-digit", minute: "2-digit" });
-const mbitStr = (kbps) => comma(String(Math.round(kbps / 100) / 10));
+// лимит для значка: от 1 Мбит/с — в Мбит/с, меньше — в кбит/с (иначе 40 кбит/с выглядели бы как «0 Мбит/с»)
+const limStr = (kbps) => kbps >= 1000 ? `${comma(String(Math.round(kbps / 100) / 10))} Мбит/с` : `${kbps} кбит/с`;
 function fmtDays(s) {
   const idx = [...new Set([...String(s)].map(Number).filter((i) => i >= 0 && i < 7))].sort((a, b) => a - b);
   if (idx.length === 7) return "Каждый день";
@@ -133,7 +137,12 @@ function connTag(conn, full) {
 async function api(path, body) {
   const opt = body === undefined ? {} :
     { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
-  const r = await fetch(path, opt);
+  let r;
+  try {
+    r = await fetch(path, opt);
+  } catch (e) {   // обрыв сети: вместо английского «Failed to fetch»
+    throw Object.assign(new Error("Нет связи с NetMap"), { status: 0 });
+  }
   const data = await r.json().catch(() => ({}));
   if (r.status === 401 && data.login && path !== "/api/login") showLogin();
   if (!r.ok) throw Object.assign(new Error(data.error || `HTTP ${r.status}`), { status: r.status });
@@ -377,13 +386,17 @@ $("logout").addEventListener("click", async () => {
 // ---------- опрос ----------
 let lastOkAt = 0;
 let polling = false;
+let stateReq = 0, stateApplied = 0;   // номер запроса: поздний ответ старого опроса не затирает новое состояние
 async function refresh(force) {
   if (!$("login").hidden) return;   // пока не введён PIN — не опрашиваем
   if (polling && !force) return;
   polling = true;
+  const id = ++stateReq;
   try {
     const s = await api("/api/state");
     if (!$("login").hidden) return;  // пока ждали ответ, сессия закончилась
+    if (id < stateApplied) return true;   // уже показан более свежий ответ
+    stateApplied = id;
     state = s;
     lastOkAt = Date.now();
     setConnLost(false);
@@ -393,10 +406,11 @@ async function refresh(force) {
     return true;
   } catch (e) {
     if (e.status === 401) return;
+    if (id < stateApplied) return true;
     setConnLost(true);
     return false;
   } finally {
-    polling = false;
+    if (id === stateReq) polling = false;
   }
 }
 
@@ -501,9 +515,9 @@ function syncRows(tbody, items, fill) {
     if (!tr || keep.has(tr)) {
       tr = el("tr", { tabindex: 0 });
       tr.dataset.mac = d.mac;
-      tr.addEventListener("click", () => select(tr.dataset.mac, tr));
+      tr.addEventListener("click", () => { if (!tr.dataset.gone) select(tr.dataset.mac, tr); });
       tr.addEventListener("keydown", (ev) => {
-        if ((ev.key === "Enter" || ev.key === " ") && ev.target === tr) { ev.preventDefault(); select(tr.dataset.mac, tr); }
+        if ((ev.key === "Enter" || ev.key === " ") && ev.target === tr && !tr.dataset.gone) { ev.preventDefault(); select(tr.dataset.mac, tr); }
       });
     }
     fill(tr, d);
@@ -528,7 +542,7 @@ function fillDevRow(tr, d) {
   else if (d.sched_block) badges.push(el("span", { class: "badge badge-danger" }, "⏰ по расписанию"));
   if (d.limit_down || d.limit_up) {
     badges.push(el("span", { class: "badge badge-info" },
-      d.limit_down ? `⏬ ${mbitStr(d.limit_down)} Мбит/с` : `⏫ ${mbitStr(d.limit_up)} Мбит/с`));
+      d.limit_down ? `⏬ ${limStr(d.limit_down)}` : `⏫ ${limStr(d.limit_up)}`));
   }
   if (!d.online) badges.push(el("span", { class: "badge badge-off" }, "офлайн"));
   tr.replaceChildren(
@@ -592,15 +606,19 @@ function monthTitle(ym) {
 
 function fillMonthRow(tr, d) {
   const sel = d.mac === selected;
-  tr.className = sel ? "selected" : "";
+  // устройство могли удалить чисткой истории (90 дней без связи) — трафик остался, карточки нет
+  const gone = !!state && !state.devices.some((x) => x.mac === d.mac);
+  tr.className = sel ? "selected" : (gone ? "gone" : "");
   tr.setAttribute("aria-selected", String(sel));
-  tr.title = d.name;
+  tr.tabIndex = gone ? -1 : 0;
+  if (gone) tr.dataset.gone = "1"; else delete tr.dataset.gone;
+  tr.title = gone ? `${d.name} — устройство удалено из списка (давно не появлялось)` : d.name;
   const pct = (d.share || 0) * 100;
   tr.replaceChildren(
     el("td", { class: "c-icon" }, el("span", { class: "ico", "aria-hidden": "true" }, EMOJI[d.icon] || EMOJI.unknown)),
     el("td", { class: "c-name" },
       el("div", { class: "name-line" }, el("span", { class: "nm" }, d.name)),
-      el("div", { class: "sub" }, `↓ ${fmtBytes(d.down)} · ↑ ${fmtBytes(d.up)}`)),
+      el("div", { class: "sub" }, gone ? "удалено · давно не появлялось" : `↓ ${fmtBytes(d.down)} · ↑ ${fmtBytes(d.up)}`)),
     el("td", { class: "c-down" }, fmtBytes(d.down)),
     el("td", { class: "c-up" }, fmtBytes(d.up)),
     el("td", { class: "c-total" }, el("b", {}, fmtBytes(d.down + d.up))),
@@ -620,13 +638,15 @@ function syncMonthSelected() {
 }
 
 let monthReq = 0;
+let monthPicked = false;   // выбрал ли пользователь прошлый месяц сам; иначе всегда показываем текущий
 async function loadMonth() {
   monthLoadedAt = Date.now();
   const sel = $("month-sel");
   const req = ++monthReq;
   let m;
   try {
-    m = await api(`/api/month${sel.value ? `?month=${encodeURIComponent(sel.value)}` : ""}`);
+    // без выбора — запрос без month: 1-го числа панель сама перейдёт на новый месяц
+    m = await api(`/api/month${monthPicked && sel.value ? `?month=${encodeURIComponent(sel.value)}` : ""}`);
   } catch (e) {
     return;   // 401 обработан в api(); остальное — попробуем при следующем обновлении
   }
@@ -659,7 +679,10 @@ async function loadMonth() {
   syncRows($("month-rows"), m.devices, fillMonthRow);
 }
 
-$("month-sel").addEventListener("change", loadMonth);
+$("month-sel").addEventListener("change", () => {
+  monthPicked = $("month-sel").selectedIndex > 0;   // первый в списке — текущий месяц
+  loadMonth();
+});
 
 // ---------- карта сети ----------
 const R_HUB = 130, R0 = 260, BLOCK_H = 92, NODE_SHIFT = 20;   // центр отпечатка ниже центра круга на 20
@@ -1424,22 +1447,28 @@ const ACT_FIELDS = {
 };
 const SWAP_FOCUS = { block: "unblock", unblock: "block" };   // кнопка меняется на противоположную
 
+// Перестроить карточку, сохранив несохранённый ввод (кроме полей reset) и фокус.
+function rebuildDetail(reset = new Set(), focusKey) {
+  const drafts = [...$("detail").querySelectorAll("input[data-k], select[data-k]")]
+    .filter((e) => !reset.has(e.dataset.k))
+    .map((e) => [e.dataset.k, e.type === "checkbox" ? e.checked : e.value]);
+  buildDetail({ keepScroll: true, focusKey });
+  for (const [k, v] of drafts) {
+    const e = [...$("detail").querySelectorAll("[data-k]")].find((x) => x.dataset.k === k);
+    if (!e) continue;
+    if (e.type === "checkbox") e.checked = v; else e.value = v;
+  }
+}
+// Поля, от которых зависит содержимое карточки (а не только живые цифры)
+const detailSig = (d) => [d.name, d.icon, d.alias, d.known, d.blocked, d.sched_block, d.limit_down, d.limit_up, d.conn, d.ip].join("|");
+
 async function act(path, body, okText, button) {
   const key = button && button.dataset ? button.dataset.k : null;
   setBusy(button, true);
   try {
     await api(path, body);
     const fresh = await refresh(true);
-    const reset = new Set(ACT_FIELDS[key] || []);
-    const drafts = [...$("detail").querySelectorAll("input[data-k], select[data-k]")]
-      .filter((e) => !reset.has(e.dataset.k))
-      .map((e) => [e.dataset.k, e.type === "checkbox" ? e.checked : e.value]);
-    buildDetail({ keepScroll: true, focusKey: SWAP_FOCUS[key] || key });
-    for (const [k, v] of drafts) {
-      const e = [...$("detail").querySelectorAll("[data-k]")].find((x) => x.dataset.k === k);
-      if (!e) continue;
-      if (e.type === "checkbox") e.checked = v; else e.value = v;
-    }
+    rebuildDetail(new Set(ACT_FIELDS[key] || []), SWAP_FOCUS[key] || key);
     if (fresh === false) okText += " (данные на экране ещё не обновились)";
     msg(okText, true);
     toast(okText);
@@ -1468,6 +1497,7 @@ function buildDetail(opts = {}) {
   const focusKey = opts.focusKey || (active && box.contains(active) ? active.getAttribute("data-k") : null);
   const hadFocus = !!opts.focusKey || (active && box.contains(active));
   const scroll = opts.keepScroll ? box.scrollTop : 0;
+  box.dataset.dsig = detailSig(d);
   const conn = connOf(d);
   const blocked = !!d.blocked;
   const mac = d.mac;
@@ -1492,7 +1522,9 @@ function buildDetail(opts = {}) {
     el("div", { class: "tile" }, el("div", { class: "tile-label" }, "Сегодня"), el("div", { id: "today", class: "tile-val" })));
 
   // 4. сведения
-  const info = el("details", { class: "dinfo", open: !mqPhone.matches },
+  // раскрытие «Сведений» переживает перестройку карточки после действия
+  const prevInfo = box.querySelector("details.dinfo");
+  const info = el("details", { class: "dinfo", open: prevInfo && opts.keepScroll ? prevInfo.open : !mqPhone.matches },
     el("summary", { "data-k": "info" }, "Сведения об устройстве"),
     el("dl", {},
       el("dt", {}, "IP"), el("dd", { class: "mono" }, d.ip || "—"),
@@ -1520,7 +1552,8 @@ function buildDetail(opts = {}) {
     if (!v) return null;
     const n = Number(v);
     // 0 не принимаем: без лимита — пустое поле, а «0» выглядел бы как лимит, которого нет
-    if (!Number.isFinite(n) || n <= 0) { inp.classList.add("invalid"); throw new Error("Лимит — число Мбит/с больше нуля, например 5 или 2,5. Без лимита — оставьте поле пустым"); }
+    // после округления до кбит/с слишком малое значение стало бы 0 — а 0 сервер понимает как «без лимита»
+    if (!Number.isFinite(n) || n <= 0 || Math.round(n * 1000) < 1) { inp.classList.add("invalid"); throw new Error("Лимит — число Мбит/с не меньше 0,001, например 5 или 2,5. Без лимита — оставьте поле пустым"); }
     return Math.round(n * 1000);
   };
   for (const inp of [limDown, limUp]) inp.addEventListener("input", () => inp.classList.remove("invalid"));
@@ -1605,6 +1638,8 @@ function buildDetail(opts = {}) {
 function updateDetailLive() {
   const d = device();
   if (!d || !$("live")) return;
+  // «Все знакомые», расписание, действие с другого устройства — карточка устарела
+  if ($("detail").dataset.dsig !== detailSig(d)) { rebuildDetail(); return; }
   const lines = (box, arr) => {
     const sig = arr.join("\n");
     if (box.dataset.sig === sig) return;

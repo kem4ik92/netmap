@@ -431,6 +431,8 @@ input.sw:checked {
 .tbl tbody tr[data-mac]:hover { background: var(--surface-2); }
 .tbl tbody tr[data-mac]:focus-visible { outline: 3px solid var(--focus); outline-offset: -3px; }
 .tbl tbody tr.selected { background: var(--accent-soft); }
+.tbl tbody tr.gone { cursor: default; color: var(--text-2); }
+.tbl tbody tr.gone:hover { background: transparent; }
 .tbl tbody tr.selected:hover { background: var(--accent-soft); }
 .tbl tbody tr.selected td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
 .tbl .c-icon { width: 52px; text-align: center; padding: 0 6px; }
