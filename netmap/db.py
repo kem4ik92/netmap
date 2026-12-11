@@ -1,6 +1,7 @@
 """Хранилище SQLite. Одно соединение на процесс, доступ под замком."""
 import sqlite3
 import threading
+from contextlib import contextmanager
 from pathlib import Path
 
 SCHEMA = """
@@ -44,6 +45,9 @@ CREATE TABLE IF NOT EXISTS schedules (
     end     TEXT,                  -- "07:00"
     enabled INTEGER DEFAULT 1
 );
+-- Итоги за день/месяц и чистка выбирают по времени по всем устройствам сразу
+CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 """
 
 
@@ -54,6 +58,7 @@ class DB:
         self.conn = sqlite3.connect(str(path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self.lock = threading.RLock()
+        self._batch = False
         with self.lock:
             self.conn.executescript(SCHEMA)
             self.conn.commit()
@@ -73,8 +78,28 @@ class DB:
     def exec(self, sql: str, args=()) -> int:
         with self.lock:
             cur = self.conn.execute(sql, args)
-            self.conn.commit()
+            if not self._batch:
+                self.conn.commit()
             return cur.lastrowid
+
+    @contextmanager
+    def batch(self):
+        """Несколько изменений одной записью на диск (один commit в конце).
+        Опрос роутера раз в 5 с иначе делал бы по 2–3 commit на каждое устройство.
+        При исключении изменения откатываются."""
+        with self.lock:
+            if self._batch:      # вложенный batch — часть внешнего
+                yield
+                return
+            self._batch = True
+            try:
+                yield
+                self.conn.commit()
+            except BaseException:
+                self.conn.rollback()
+                raise
+            finally:
+                self._batch = False
 
     def event(self, ts: float, mac: str | None, kind: str, text: str) -> None:
         self.exec("INSERT INTO events (ts, mac, kind, text) VALUES (?,?,?,?)", (ts, mac, kind, text))

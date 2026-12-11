@@ -19,9 +19,12 @@ SESSION_MAX_SECONDS = 24 * 3600
 
 
 class AuthError(Exception):
-    def __init__(self, status: int, msg: str):
+    def __init__(self, status: int, msg: str, attempt: bool = False):
         super().__init__(msg)
         self.status = status
+        # True — это была настоящая попытка с неверным PIN (её стоит записать в журнал).
+        # Запросы во время блокировки — нет, иначе подбор засорял бы журнал без ограничений.
+        self.attempt = attempt
 
 
 class Auth:
@@ -57,6 +60,8 @@ class Auth:
 
     def login(self, ip: str, pin: str) -> str:
         """Возвращает токен сессии или бросает AuthError."""
+        if not self.enabled:
+            raise AuthError(400, "PIN не задан — вход не нужен")
         with self._lock:
             self._verify(ip, pin)
             token = secrets.token_urlsafe(32)
@@ -78,7 +83,8 @@ class Auth:
                 self._verify(ip, current)
             except AuthError as e:
                 # 401 в панели означает «нужно войти» — здесь это просто неверный текущий PIN
-                raise AuthError(403 if e.status == 401 else e.status, str(e).replace("Неверный PIN", "Неверный текущий PIN"))
+                raise AuthError(403 if e.status == 401 else e.status,
+                                str(e).replace("Неверный PIN", "Неверный текущий PIN"), e.attempt)
             if hmac.compare_digest(new.encode(), self.pin.encode()):
                 raise AuthError(400, "Новый PIN совпадает с текущим")
             self.pin = new
@@ -87,7 +93,11 @@ class Auth:
     def _verify(self, ip: str, pin: str) -> None:
         """Проверка PIN с защитой от подбора. Вызывать под self._lock."""
         now = self.clock()
-        if now < self._global_locked_until:
+        self._purge(now)
+        # Общая блокировка не действует на вход с самого ПК: иначе гость с нескольких адресов
+        # мог бы бесконечно не пускать владельца. Защита по адресу при этом остаётся.
+        local = ip in ("127.0.0.1", "::1")
+        if now < self._global_locked_until and not local:
             raise AuthError(429, f"Слишком много неверных попыток. Вход закрыт ещё на {_left(self._global_locked_until - now)}")
         if now < self._locked_until.get(ip, 0):
             raise AuthError(429, f"Слишком много неверных попыток. Попробуйте через {_left(self._locked_until[ip] - now)}")
@@ -98,15 +108,23 @@ class Auth:
 
         fails = [t for t in self._fails.get(ip, []) if now - t < IP_LOCK_SECONDS] + [now]
         self._fails[ip] = fails
-        self._global_fails = [t for t in self._global_fails if now - t < 3600] + [now]
+        if not local:
+            self._global_fails = [t for t in self._global_fails if now - t < 3600] + [now]
         if len(self._global_fails) >= GLOBAL_MAX_FAILS:
             self._global_locked_until = now + GLOBAL_LOCK_SECONDS
             self._global_fails = []
         if len(fails) >= IP_MAX_FAILS:
             self._locked_until[ip] = now + IP_LOCK_SECONDS
             self._fails.pop(ip, None)
-            raise AuthError(429, f"Неверный PIN. Слишком много попыток — вход закрыт на {_left(IP_LOCK_SECONDS)}")
-        raise AuthError(401, f"Неверный PIN (осталось попыток: {IP_MAX_FAILS - len(fails)})")
+            raise AuthError(429, f"Неверный PIN. Слишком много попыток — вход закрыт на {_left(IP_LOCK_SECONDS)}",
+                            attempt=True)
+        raise AuthError(401, f"Неверный PIN (осталось попыток: {IP_MAX_FAILS - len(fails)})", attempt=True)
+
+    def _purge(self, now: float) -> None:
+        """Забыть просроченные входы, ошибки и блокировки (словари не растут бесконечно)."""
+        self._sessions = {t: c for t, c in self._sessions.items() if now - c <= SESSION_MAX_SECONDS}
+        self._locked_until = {ip: u for ip, u in self._locked_until.items() if u > now}
+        self._fails = {ip: f for ip, f in self._fails.items() if f and now - f[-1] < IP_LOCK_SECONDS}
 
     def logout(self, token: str | None) -> None:
         with self._lock:

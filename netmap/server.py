@@ -1,4 +1,5 @@
 """HTTP-сервер: веб-панель и JSON API. Только стандартная библиотека."""
+import ipaddress
 import json
 import logging
 import os
@@ -8,7 +9,6 @@ import time
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, urlparse
 
 from .auth import COOKIE, Auth, AuthError
@@ -22,6 +22,11 @@ STATIC = Path(__file__).parent / "static"
 MAC_RE = re.compile(r"^[0-9A-F]{2}(:[0-9A-F]{2}){5}$")
 TIME_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 MONTH_RE = re.compile(r"^(\d{4})-(0[1-9]|1[0-2])$")
+# Content-Security-Policy: страница берёт скрипты и стили только со своего адреса.
+# Если в имени устройства (его задаёт кто угодно в Wi-Fi) окажется HTML — он не выполнится,
+# даже если где-то в панели закрадётся ошибка вывода.
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+       "connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 CTYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
           ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml"}
 
@@ -161,7 +166,7 @@ class App:
     def update_device(self, b: dict) -> dict:
         mac = self._device(b.get("mac"))["mac"]
         if "alias" in b:
-            alias = (b["alias"] or "").strip()[:60] or None
+            alias = str(b["alias"] or "").strip()[:60] or None
             self.db.exec("UPDATE devices SET alias=? WHERE mac=?", (alias, mac))
         if "icon" in b:
             icon = b["icon"] or None
@@ -232,6 +237,35 @@ class App:
             raise ApiError(502, f"роутер не выполнил команду: {e}")
 
 
+def host_allowed(host_header: str | None, extra: set[str] | None = None) -> bool:
+    """Защита от DNS rebinding: чужой сайт может подменить свой адрес на 127.0.0.1 и читать
+    панель из браузера (без PIN — и управлять). Поэтому принимаем только запросы, в которых
+    Host — IP-адрес, localhost, имя этого компьютера или имя из NETMAP_ALLOWED_HOSTS."""
+    if not host_header:
+        return True   # HTTP/1.0 без Host — браузеры так не делают
+    host = host_header.strip().lower()
+    if host.startswith("["):                       # [::1]:8080
+        host = host[1:host.find("]")] if "]" in host else host[1:]
+    elif host.count(":") == 1:                     # 192.168.31.5:8080
+        host = host.split(":")[0]
+    host = host.rstrip(".")
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    me = socket.gethostname().lower()
+    if host == me or host.split(".")[0] == me.split(".")[0]:   # desktop-home, desktop-home.lan
+        return True
+    return host in (extra or set())
+
+
+def _allowed_hosts_env() -> set[str]:
+    return {h.strip().lower() for h in os.environ.get("NETMAP_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+
 def _opt_int(v):
     if v in (None, "", 0, "0"):
         return None
@@ -245,8 +279,11 @@ def _opt_int(v):
 
 
 def make_handler(app: App):
+    allowed_extra = _allowed_hosts_env()
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "NetMap"
+        timeout = 15   # медленное или зависшее соединение не держит поток вечно
 
         def log_message(self, fmt, *args):
             log.debug(fmt, *args)
@@ -258,6 +295,8 @@ def make_handler(app: App):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Content-Security-Policy", CSP)
+            self.send_header("Referrer-Policy", "no-referrer")
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
@@ -268,12 +307,30 @@ def make_handler(app: App):
 
         # ---------- PIN ----------
         def _token(self) -> str | None:
-            c = SimpleCookie()
+            # Разбираем вручную: SimpleCookie молча отбрасывает все cookie после первой «кривой»
+            # (их могут оставить другие программы на том же адресе) — и вход терялся бы.
+            for part in (self.headers.get("Cookie") or "").split(";"):
+                k, sep, v = part.strip().partition("=")
+                if sep and k == COOKIE and v:
+                    return v.strip('"')
+            return None
+
+        def _host_ok(self) -> bool:
+            """True — Host допустим; иначе ответ 421 уже отправлен."""
+            if host_allowed(self.headers.get("Host"), allowed_extra):
+                return True
+            log.warning("Отклонён запрос с Host=%r от %s", self.headers.get("Host"), self.client_address[0])
+            self._json(421, {"error": "Неизвестное имя сервера. Откройте панель по IP-адресу "
+                                      "или добавьте имя в NETMAP_ALLOWED_HOSTS в .env"})
+            return False
+
+        def _fail(self, where: str):
+            """Неожиданная ошибка: в журнал и понятный ответ вместо оборванного соединения."""
+            log.exception("Ошибка обработки %s %s", where, self.path)
             try:
-                c.load(self.headers.get("Cookie") or "")
-            except Exception:
-                return None
-            return c[COOKIE].value if COOKIE in c else None
+                self._json(500, {"error": "внутренняя ошибка, подробности в журнале программы"})
+            except OSError:
+                pass
 
         def _need_pin(self) -> bool:
             """True — запрос не авторизован, ответ 401 уже отправлен."""
@@ -287,7 +344,8 @@ def make_handler(app: App):
             try:
                 token = app.auth.login(ip, str(body.get("pin", "")))
             except AuthError as e:
-                app.db.event(time.time(), None, "error", f"Неверный PIN с адреса {ip}")
+                if e.attempt:
+                    app.db.event(time.time(), None, "error", f"Неверный PIN с адреса {ip}")
                 return self._json(e.status, {"error": str(e)})
             # Без Max-Age/Expires — cookie живёт до закрытия браузера
             cookie = f"{COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
@@ -298,7 +356,7 @@ def make_handler(app: App):
             try:
                 app.auth.change_pin(self._token(), ip, str(body.get("current", "")), str(body.get("new", "")))
             except AuthError as e:
-                if e.status in (403, 429):
+                if e.attempt:
                     app.db.event(time.time(), None, "error", f"Неверный текущий PIN при смене PIN с адреса {ip}")
                 return self._json(e.status, {"error": str(e)})
             warning = app.save_pin(app.auth.pin)
@@ -311,6 +369,8 @@ def make_handler(app: App):
             self._json(200, {"ok": True}, {"Set-Cookie": f"{COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"})
 
         def do_GET(self):
+            if not self._host_ok():
+                return
             u = urlparse(self.path)
             q = {k: v[0] for k, v in parse_qs(u.query).items()}
             try:
@@ -333,8 +393,12 @@ def make_handler(app: App):
                 self._json(e.status, {"error": str(e)})
             except ValueError as e:
                 self._json(400, {"error": str(e)})
+            except Exception:
+                self._fail("GET")
 
         def do_POST(self):
+            if not self._host_ok():
+                return
             # Защита от запросов с чужих сайтов: только JSON (браузер тогда делает
             # CORS-preflight, который мы не разрешаем) и только с того же адреса.
             if not (self.headers.get("Content-Type") or "").startswith("application/json"):
@@ -344,7 +408,9 @@ def make_handler(app: App):
                 return self._json(403, {"error": "чужой источник"})
             try:
                 n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(min(n, 65536)) or b"{}")
+                if n < 0 or n > 65536:   # отрицательная длина подвесила бы чтение до закрытия соединения
+                    return self._json(413, {"error": "слишком большой запрос"})
+                body = json.loads(self.rfile.read(n) or b"{}")
                 body = body if isinstance(body, dict) else {}
                 path = urlparse(self.path).path
                 if path == "/api/login":
@@ -369,8 +435,10 @@ def make_handler(app: App):
                 self._json(200, fn(body))
             except ApiError as e:
                 self._json(e.status, {"error": str(e)})
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):   # JSONDecodeError, кодировка, Content-Length, [[[[…
                 self._json(400, {"error": "неверный JSON"})
+            except Exception:
+                self._fail("POST")
 
         def _static(self, name: str):
             path = (STATIC / name).resolve()
