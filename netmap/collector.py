@@ -1,5 +1,6 @@
 """Фоновый сбор данных с роутера: устройства, онлайн/офлайн, трафик, расписания."""
 import logging
+import re
 import threading
 import time
 from datetime import datetime
@@ -11,6 +12,14 @@ from .routers import Router
 
 log = logging.getLogger("netmap.collector")
 CLEANUP_EVERY = 6 * 3600   # секунд между чистками истории
+HOSTNAME_MAX = 64
+_CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u202a-\u202e\u2066-\u2069]")
+
+
+def clean_hostname(name: str | None) -> str:
+    """Имя устройства задаёт кто угодно в Wi‑Fi: убираем управляющие и «невидимые» символы
+    (в т.ч. смену направления текста) и обрезаем до HOSTNAME_MAX."""
+    return _CONTROL.sub("", name or "").strip()[:HOSTNAME_MAX]
 
 
 class Collector:
@@ -23,6 +32,11 @@ class Collector:
         self._stop = threading.Event()
         self._last_cleanup = 0.0
         self.last_error: str | None = None
+        # apply_schedules вызывается и из потока опроса, и из HTTP-запросов
+        self._sched_lock = threading.Lock()
+        # Ошибки расписания, о которых уже написали в журнал: mac → текст.
+        # Иначе при неподдерживаемой блокировке запись появлялась бы каждые 5 с.
+        self._sched_errors: dict[str, str] = {}
 
     # ---------- цикл ----------
     def start(self) -> threading.Thread:
@@ -69,8 +83,14 @@ class Collector:
         self._last_poll = now
         hour = int(now // 3600 * 3600)
 
+        with self.db.batch():
+            self._store(devices, now, dt, hour)
+        self.apply_schedules(now)
+
+    def _store(self, devices, now: float, dt: float, hour: int):
         seen = set()
         for d in devices:
+            d.hostname = clean_hostname(d.hostname)
             seen.add(d.mac)
             row = self.db.one("SELECT online FROM devices WHERE mac=?", (d.mac,))
             if row is None:
@@ -100,29 +120,34 @@ class Collector:
                 self.db.exec("UPDATE devices SET online=0, down_bps=0, up_bps=0 WHERE mac=?", (row["mac"],))
                 self.db.event(now, row["mac"], "offline", "вышло из сети")
 
-        self.apply_schedules(now)
-
     # ---------- расписания ----------
     def apply_schedules(self, now: float):
         """Включает/снимает блокировку по расписанию. Работает, пока программа запущена."""
-        dt = datetime.fromtimestamp(now)
-        active: set[str] = set()
-        for s in self.db.query("SELECT * FROM schedules WHERE enabled=1"):
-            if schedule_active(s["days"], s["start"], s["end"], dt):
-                active.add(s["mac"])
+        with self._sched_lock:
+            dt = datetime.fromtimestamp(now)
+            active: set[str] = set()
+            for s in self.db.query("SELECT * FROM schedules WHERE enabled=1"):
+                if schedule_active(s["days"], s["start"], s["end"], dt):
+                    active.add(s["mac"])
 
-        for d in self.db.query("SELECT mac, blocked, sched_block FROM devices"):
-            want = 1 if d["mac"] in active else 0
-            if want == d["sched_block"]:
-                continue
-            try:
-                self.router.set_blocked(d["mac"], bool(want or d["blocked"]))
-                self.db.exec("UPDATE devices SET sched_block=? WHERE mac=?", (want, d["mac"]))
-                self.db.event(now, d["mac"], "action",
+            for d in self.db.query("SELECT mac, blocked, sched_block FROM devices"):
+                mac = d["mac"]
+                want = 1 if mac in active else 0
+                if want == d["sched_block"]:
+                    self._sched_errors.pop(mac, None)
+                    continue
+                try:
+                    self.router.set_blocked(mac, bool(want or d["blocked"]))
+                except Exception as e:  # не умеет (501) или роутер недоступен — попробуем на следующем опросе
+                    text = str(e) if isinstance(e, NotImplementedError) else f"расписание: роутер не выполнил команду: {e}"
+                    if self._sched_errors.get(mac) != text:
+                        self._sched_errors[mac] = text
+                        self.db.event(now, mac, "error", text)
+                    continue
+                self._sched_errors.pop(mac, None)
+                self.db.exec("UPDATE devices SET sched_block=? WHERE mac=?", (want, mac))
+                self.db.event(now, mac, "action",
                               "заблокировано по расписанию" if want else "расписание закончилось, доступ открыт")
-            except NotImplementedError as e:
-                if self.last_error != str(e):
-                    self.db.event(now, d["mac"], "error", str(e))
 
 
 def schedule_active(days: str, start: str, end: str, dt: datetime) -> bool:
