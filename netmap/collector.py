@@ -32,6 +32,8 @@ class Collector:
         self._stop = threading.Event()
         self._last_cleanup = 0.0
         self.last_error: str | None = None
+        self.router_info = None                            # RouterInfo или None
+        self.rate: tuple[float, float] | None = None       # вся сеть сейчас, байт/с (загрузка, отдача)
         # apply_schedules вызывается и из потока опроса, и из HTTP-запросов
         self._sched_lock = threading.Lock()
         # Ошибки расписания, о которых уже написали в журнал: mac → текст.
@@ -70,6 +72,7 @@ class Collector:
                     self.db.event(time.time(), None, "error", f"Ошибка опроса роутера: {e}")
                 self.last_error = str(e)
                 self._last_poll = None
+                self.rate = self.router_info = None
             self._stop.wait(self.interval)
 
     # ---------- один опрос ----------
@@ -85,6 +88,12 @@ class Collector:
 
         with self.db.batch():
             self._store(devices, now, dt, hour)
+        self.rate = (sum(d.down_bps for d in devices), sum(d.up_bps for d in devices))
+        try:
+            self.router_info = self.router.get_info()
+        except Exception as e:   # состояние роутера — не повод терять список устройств
+            log.debug("Состояние роутера не получено: %s", e)
+            self.router_info = None
         self.apply_schedules(now)
 
     def _store(self, devices, now: float, dt: float, hour: int):

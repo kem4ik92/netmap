@@ -11,7 +11,7 @@ import time
 import urllib.parse
 import urllib.request
 
-from .base import LAN, WIFI5, WIFI24, Device, Router
+from .base import LAN, WIFI5, WIFI24, Device, Router, RouterInfo
 
 # Публичный ключ из JS страницы входа MiWiFi (одинаков у большинства прошивок;
 # если на странице другой — берём со страницы).
@@ -34,6 +34,7 @@ class XiaomiRouter(Router):
         self.password = password
         self.timeout = timeout
         self.token: str | None = None
+        self._status: dict = {}
 
     # ---------- HTTP ----------
     def _get(self, url: str) -> str:
@@ -75,7 +76,8 @@ class XiaomiRouter(Router):
     # ---------- данные ----------
     def get_devices(self) -> list[Device]:
         devlist = self._api("misystem/devicelist").get("list", [])
-        status = self._api("misystem/status").get("dev", [])
+        self._status = self._api("misystem/status")
+        status = self._status.get("dev", [])
         speeds = {d.get("mac", "").upper(): d for d in status}
 
         out = []
@@ -96,6 +98,20 @@ class XiaomiRouter(Router):
             ))
         return out
 
+    def get_info(self):
+        """Состояние из того же ответа misystem/status (лишнего запроса нет). НЕ ПРОВЕРЕНО дома:
+        имена полей — по известному API; чего нет в ответе, то в панели не показывается."""
+        s = self._status
+        hw, cpu, mem = (s.get(k) if isinstance(s.get(k), dict) else {} for k in ("hardware", "cpu", "mem"))
+        return RouterInfo(
+            model=str(hw.get("platform") or "") or None,
+            firmware=str(hw.get("version") or "") or None,
+            uptime_s=_num(s.get("upTime")) or None,
+            cpu_pct=_pct(cpu.get("load")),
+            mem_pct=_pct(mem.get("usage")),
+            temp_c=_num(s.get("temperature")) or None,   # 0 = датчика нет
+        )
+
     def set_limit(self, mac, down_kbps, up_kbps):
         raise NotImplementedError("Ограничение скорости для Xiaomi — этап 4, нужно проверить API дома")
 
@@ -106,6 +122,14 @@ class XiaomiRouter(Router):
 def _find(text: str, pattern: str) -> str | None:
     m = re.search(pattern, text)
     return m.group(1) if m else None
+
+
+def _pct(v) -> float | None:
+    """Доля 0…1 → проценты; нет значения или вне диапазона → None."""
+    if v is None:
+        return None
+    n = _num(v)
+    return n * 100 if 0 <= n <= 1 else None
 
 
 def _num(v) -> float:

@@ -2,7 +2,7 @@
 import random
 import time
 
-from .base import LAN, WIFI5, WIFI24, Device, Router
+from .base import LAN, WIFI5, WIFI24, Device, Router, RouterInfo
 
 # mac, ip, hostname, conn, средняя скорость загрузки (КБ/с), вероятность быть онлайн
 _PROFILES = [
@@ -55,6 +55,11 @@ class MockRouter(Router):
                     up = min(up, lu * 1000 / 8)
             out.append(Device(mac, ip, host, conn, down, up))
         return out
+
+    def get_info(self):
+        return RouterInfo(model="Тестовый роутер", firmware="0.0.0-mock",
+                          uptime_s=time.time() - self._start + 11 * 86400 + 5 * 3600,
+                          cpu_pct=random.uniform(8, 35), mem_pct=random.uniform(46, 50), temp_c=random.uniform(51, 54))
 
     def set_limit(self, mac, down_kbps, up_kbps):
         if down_kbps is None and up_kbps is None:

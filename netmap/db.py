@@ -47,6 +47,24 @@ CREATE TABLE IF NOT EXISTS schedules (
 );
 -- Итоги за день/месяц и чистка выбирают по времени по всем устройствам сразу
 CREATE INDEX IF NOT EXISTS usage_hour ON usage(hour);
+-- пульс сети: одна строка на проверку интернета (≈ раз в 20 с)
+CREATE TABLE IF NOT EXISTS pulse (
+    ts       INTEGER PRIMARY KEY,
+    latency  REAL,                 -- мс, NULL = нет ответа
+    loss     REAL,                 -- 0 или 1 за одну проверку
+    down_bps REAL,                 -- вся сеть, байт/с; NULL = роутер не ответил
+    up_bps   REAL
+);
+CREATE TABLE IF NOT EXISTS speedtests (
+    ts       REAL,
+    down_bps REAL,                 -- бит/с (в отличие от остальных таблиц)
+    up_bps   REAL,
+    ping_ms  REAL,
+    error    TEXT
+);
+CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+-- своё место устройства на карте; нет строки = автораскладка
+CREATE TABLE IF NOT EXISTS layout (mac TEXT PRIMARY KEY, x REAL, y REAL);
 CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 """
 

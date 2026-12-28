@@ -1,11 +1,13 @@
 """HTTP-сервер: веб-панель и JSON API. Только стандартная библиотека."""
 import ipaddress
 import json
+import math
 import logging
 import os
 import re
 import socket
 import time
+from dataclasses import asdict
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,8 +16,10 @@ from urllib.parse import parse_qs, urlparse
 from .auth import COOKIE, Auth, AuthError
 from .collector import Collector
 from .db import DB
+from .monitor import Monitor, health
 from .icons import ICONS, guess_icon
 from .oui import OuiDB, icon_for_vendor, is_random
+from .speedtest import EVERY, SpeedTester
 
 log = logging.getLogger("netmap.server")
 STATIC = Path(__file__).parent / "static"
@@ -40,10 +44,13 @@ class ApiError(Exception):
 class App:
     """Логика API, отделённая от HTTP — удобно тестировать."""
 
-    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None, save_pin=None, oui: OuiDB | None = None):
+    def __init__(self, db: DB, collector: Collector, auth: Auth | None = None, save_pin=None, oui: OuiDB | None = None,
+                 monitor: Monitor | None = None, speed: SpeedTester | None = None):
         self.db = db
         self.collector = collector
         self.auth = auth or Auth(None)
+        self.monitor = monitor or Monitor(db, lambda: ([], False))   # не запущен — «Идёт проверка…»
+        self.speed = speed or SpeedTester(db)
         self.oui = oui   # None — база производителей не используется (тесты)
         # save_pin(new) -> предупреждение или None; по умолчанию новый PIN живёт только в памяти
         self.save_pin = save_pin or (lambda new: "Новый PIN действует до перезапуска программы.")
@@ -75,6 +82,7 @@ class App:
         today = {r["mac"]: r for r in self.db.query(
             "SELECT mac, SUM(down_bytes) d, SUM(up_bytes) u FROM usage WHERE hour >= ? GROUP BY mac",
             (int(midnight // 3600 * 3600),))}
+        layout = {r["mac"]: {"x": r["x"], "y": r["y"]} for r in self.db.query("SELECT * FROM layout")}
         devices = []
         for d in self.db.query("SELECT * FROM devices ORDER BY online DESC, down_bps DESC"):
             t = today.get(d["mac"], {})
@@ -84,11 +92,19 @@ class App:
             d["random_mac"] = is_random(d["mac"])
             d["icon_auto"] = self._icon_auto(d["mac"], d["hostname"])
             d["name"] = self._name(d["mac"], d["alias"], d["hostname"])
+            d["pos"] = layout.get(d["mac"])
             devices.append(d)
         events = self.db.query("SELECT * FROM events ORDER BY id DESC LIMIT 100")
-        return {"router": self.router.name, "error": self.collector.last_error, "auth": self.auth.enabled,
+        net, speed = self.monitor.snapshot(), self.speed.snapshot()
+        info = asdict(self.collector.router_info) if self.collector.router_info else None
+        return {"net": net, "speed": speed, "router_info": info,
+                "health": health(net, self.collector.last_error, info, speed, sum(not d["known"] for d in devices)),
+                "router": self.router.name, "error": self.collector.last_error, "auth": self.auth.enabled,
                 "oui": bool(self.oui and self.oui.loaded),
                 "now": time.time(), "devices": devices, "events": events, "icons": ICONS}
+
+    def pulse(self, hours: int) -> list[dict]:
+        return self.monitor.history(max(1, min(hours, 24 * 7)))
 
     def usage(self, mac: str, hours: int) -> list[dict]:
         self._device(mac)
@@ -217,6 +233,35 @@ class App:
         self.collector.apply_schedules(time.time())
         return {"ok": True}
 
+    def run_speedtest(self, b: dict) -> dict:
+        if not self.speed.start_test():
+            raise ApiError(409, "тест уже идёт")
+        return {"ok": True}
+
+    def speed_settings(self, b: dict) -> dict:
+        every, pct = _opt_int(b.get("every")) or 0, _opt_int(b.get("alert_pct")) or 0
+        plan = _opt_float(b.get("plan"))
+        if every not in EVERY:
+            raise ApiError(400, "неизвестная частота теста")
+        if not 10 <= pct <= 100:
+            raise ApiError(400, "порог тревоги — от 10 до 100%")
+        if plan is not None and not 1 <= plan <= 10000:
+            raise ApiError(400, "скорость по тарифу — от 1 до 10000 Мбит/с")
+        self.speed.save_settings(every, plan, pct)
+        return {"ok": True}
+
+    def set_layout(self, b: dict) -> dict:
+        mac = self._device(b.get("mac"))["mac"]
+        x, y = _opt_float(b.get("x")), _opt_float(b.get("y"))
+        if x is None or y is None or abs(x) > 5000 or abs(y) > 5000:
+            raise ApiError(400, "неверное место на карте")
+        self.db.exec("INSERT OR REPLACE INTO layout (mac, x, y) VALUES (?,?,?)", (mac, x, y))
+        return {"ok": True}
+
+    def reset_layout(self, b: dict) -> dict:
+        self.db.exec("DELETE FROM layout")
+        return {"ok": True}
+
     # ---------- помощники ----------
     def _device(self, mac) -> dict:
         mac = str(mac or "").upper()
@@ -275,6 +320,18 @@ def _opt_int(v):
         raise ApiError(400, f"ожидалось число: {v!r}")
     if n < 0:
         raise ApiError(400, "число должно быть положительным")
+    return n
+
+
+def _opt_float(v):
+    if v in (None, ""):
+        return None
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        n = math.nan
+    if not math.isfinite(n):
+        raise ApiError(400, f"ожидалось число: {v!r}")
     return n
 
 
@@ -388,6 +445,10 @@ def make_handler(app: App):
                     return self._json(200, app.schedules(q.get("mac", "").upper() or None))
                 if u.path == "/api/month":
                     return self._json(200, app.month(q.get("month") or None))
+                if u.path == "/api/pulse":
+                    return self._json(200, app.pulse(int(q.get("hours", 1))))
+                if u.path == "/api/speedtests":
+                    return self._json(200, app.speed.history())
                 self._json(404, {"error": "не найдено"})
             except ApiError as e:
                 self._json(e.status, {"error": str(e)})
@@ -427,6 +488,10 @@ def make_handler(app: App):
                     "/api/limit": app.set_limit,
                     "/api/block": app.set_block,
                     "/api/schedules": app.add_schedule,
+                    "/api/speedtest": app.run_speedtest,
+                    "/api/speedtest/settings": app.speed_settings,
+                    "/api/layout": app.set_layout,
+                    "/api/layout/reset": app.reset_layout,
                     "/api/schedules/delete": app.delete_schedule,
                 }
                 fn = routes.get(path)

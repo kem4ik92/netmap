@@ -285,13 +285,15 @@ function showLogin() {
   for (const id of ["dev-rows", "events", "map", "summary", "detail", "month-rows", "month-sel", "month-total", "month-note", "alert-text"]) $(id).replaceChildren();
   monthLoadedAt = 0;
   mapReset();
+  if (typeof resetOverview === "function") resetOverview();
   sumEls = null;
   alertSig = ""; evSig = "";
   $("detail").hidden = true;
   $("detail-scrim").hidden = true;
   $("alert").hidden = true;
   $("conn-banner").hidden = true;
-  $("main").classList.remove("stale");
+  for (const id of ["main", "overview"]) $(id).classList.remove("stale");
+  $("net-banner").hidden = true;
   $("map-updated").hidden = true;
   $("map-empty").hidden = true;
   $("dev-empty").hidden = true;
@@ -317,7 +319,7 @@ $("login-form").addEventListener("submit", async (ev) => {
     setFormMsg($("login-msg"), "err", "");
     $("pin").classList.remove("invalid");
     await refresh(true);
-    mapSvg.focus({ preventScroll: true });   // фокус не должен остаться на скрытой форме входа
+    document.querySelector(".views [aria-current]").focus({ preventScroll: true });   // фокус не должен остаться на скрытой форме входа
   } catch (e) {
     setFormMsg($("login-msg"), "err", e.message);
     shake($("pin"));
@@ -383,6 +385,23 @@ $("logout").addEventListener("click", async () => {
   buildDetail();   // selected уже сброшен — карточка закроется
 });
 
+// ---------- разделы «Обзор» / «Карта» ----------
+let view = "overview";
+try { if (localStorage.getItem("netmap-view") === "map") view = "map"; } catch (e) { /* ignore */ }
+function setView(v) {
+  view = v;
+  try { localStorage.setItem("netmap-view", v); } catch (e) { /* ignore */ }
+  if (v !== "map") { setMapFull(false); if (selected) closeDetail(false); }
+  $("overview").hidden = v !== "overview";
+  $("main").hidden = v !== "map";
+  for (const b of document.querySelectorAll("[data-view]")) {
+    if (b.dataset.view === v) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+  }
+  if (state) render();
+}
+for (const b of document.querySelectorAll("[data-view]")) b.addEventListener("click", () => setView(b.dataset.view));
+document.querySelector(".skip-link").addEventListener("click", () => setView("map"));
+
 // ---------- опрос ----------
 let lastOkAt = 0;
 let polling = false;
@@ -416,7 +435,7 @@ async function refresh(force) {
 
 function setConnLost(lost) {
   $("conn-banner").hidden = !lost;
-  $("main").classList.toggle("stale", lost && lastOkAt > 0);
+  for (const id of ["main", "overview"]) $(id).classList.toggle("stale", lost && lastOkAt > 0);
   const upd = $("map-updated");
   if (lost && lastOkAt) { upd.hidden = false; setText(upd, `обновлено в ${fmtHM(lastOkAt)}`); }
   else upd.hidden = true;
@@ -433,6 +452,7 @@ function render() {
   renderTable();
   syncMonthSelected();
   renderEvents();
+  if (typeof renderOverview === "function") renderOverview();   // overview.js загружается следом
   if (selected && !device()) closeDetail(false);
   updateDetailLive();
   document.body.classList.remove("is-loading");
@@ -579,7 +599,7 @@ function renderEvents() {
   if (!list.length) ul.replaceChildren(el("li", { class: "ev-empty" }, "Событий пока нет"));
   else ul.replaceChildren(...list.map((e) => {
     const k = String(e.kind || "");
-    const icon = k === "new" ? "🆕" : k === "error" ? "⚠" : k === "info" ? "ⓘ" : "•";
+    const icon = k === "new" ? "🆕" : k === "error" ? "⚠" : k === "alert" ? "🚨" : k === "info" ? "ⓘ" : "•";
     return el("li", { class: `ev ev-${k.replace(/[^a-z]/g, "")}` },
       el("span", { class: "ev-time" }, fmtTime(e.ts)),
       el("span", { class: "ev-icon", "aria-hidden": "true" }, icon),
@@ -936,7 +956,10 @@ function renderMap() {
   const groups = groupVisible();
   const key = ($("show-offline").checked ? "1" : "0") + BRANCHES.map((c) =>
     `${c}:${groups[c].map((d) => `${d.mac}\u0001${d.name}\u0001${iconOf(d)}`).join("\u0002")}`).join("\u0003");
-  if (key !== M.key) { M.key = key; relayout(groups); }
+  // своё место устройства — часть раскладки; пока узел тащат, карту не перестраиваем
+  const pins = state.devices.filter((d) => d.pos).map((d) => `${d.mac}${d.pos.x},${d.pos.y}`).sort().join();
+  $("map-reset").hidden = !mapEdit || !pins;
+  if (key + pins !== M.key && !(gesture && gesture.type === "node")) { M.key = key + pins; relayout(groups); }
   updateMapLive(groups);
   const nVis = BRANCHES.reduce((s, c) => s + groups[c].length, 0);
   $("map-empty").hidden = nVis > 0;
@@ -952,6 +975,12 @@ function renderMap() {
 function relayout(groups) {
   const L = computeLayout(groups);
   const first = !M.world;
+  for (const c of BRANCHES) for (const d of groups[c]) if (d.pos) {
+    const p = L.pos.get(d.mac), w = L.world, hw = p.labelW / 2 + 6;
+    p.x = d.pos.x; p.y = d.pos.y;
+    w.minX = Math.min(w.minX, p.x - hw); w.maxX = Math.max(w.maxX, p.x + hw);
+    w.minY = Math.min(w.minY, p.y - 40); w.maxY = Math.max(w.maxY, p.y + 74);
+  }
   for (const c of BRANCHES) {
     const h = M.hubs[c] || (M.hubs[c] = makeHub(c));
     const hl = L.hubs[c];
@@ -1212,6 +1241,38 @@ mapSvg.addEventListener("wheel", (ev) => {
   zoomAt(Math.exp(-dy * 0.0015), p.x, p.y, false);
 }, { passive: false });
 
+// режим «Расставить»: узлы перетаскиваются, место запоминается на сервере (общее для ПК и телефона)
+let mapEdit = false;
+function setMapEdit(on) {
+  mapEdit = on;
+  $("map-edit").setAttribute("aria-pressed", String(on));
+  $("map-edit").textContent = on ? "Готово" : "Расставить";
+  mapSvg.classList.toggle("editing", on);
+  if (state) renderMap();
+}
+$("map-edit").addEventListener("click", () => {
+  setMapEdit(!mapEdit);
+  if (mapEdit) toast("Перетащите устройства мышью или пальцем. С клавиатуры — стрелками");
+});
+$("map-reset").addEventListener("click", async () => {
+  if (!confirm("Вернуть автоматическую расстановку для всех устройств?")) return;
+  try { await api("/api/layout/reset", {}); await refresh(true); fitMap(true); $("map-edit").focus(); }
+  catch (e) { if (e.status !== 401) toast(e.message, "err"); }
+});
+function moveNode(n, x, y) {
+  n.x = n.tx = Math.max(-2000, Math.min(2000, x));
+  n.y = n.ty = Math.max(-2000, Math.min(2000, y));
+  drawPositions();
+}
+async function saveNode(n) {
+  const pos = { x: Math.round(n.tx), y: Math.round(n.ty) };
+  const d = state && state.devices.find((v) => v.mac === n.mac);
+  if (d) d.pos = pos;
+  M.userMoved = true;   // не вписывать карту заново под рукой
+  try { await api("/api/layout", { mac: n.mac, ...pos }); await refresh(true); }
+  catch (e) { if (e.status !== 401) toast(`Место не сохранено: ${e.message}`, "err"); }
+}
+
 const ptrs = new Map();
 let gesture = null;
 let lastTap = null;
@@ -1221,9 +1282,15 @@ mapSvg.addEventListener("pointerdown", (ev) => {
   if (ev.pointerType === "mouse" && ev.button !== 0) return;
   if (ptrs.size === 0) M.dragged = false;
   ptrs.set(ev.pointerId, svgPoint(ev));
-  if (ptrs.size === 1) {
+  const grab = mapEdit && ptrs.size === 1 && ev.target.closest(".node");
+  const grabbed = grab && M.nodes.get(grab.dataset.mac);
+  if (grabbed) {
+    cancelAnimationFrame(M.posRaf);
+    const p = ptrs.get(ev.pointerId);
+    gesture = { type: "node", id: ev.pointerId, n: grabbed, sx: p.x, sy: p.y, x0: grabbed.x, y0: grabbed.y };
+  } else if (ptrs.size === 1) {
     gesture = { type: "maybe", id: ev.pointerId, sx: ptrs.get(ev.pointerId).x, sy: ptrs.get(ev.pointerId).y, v0: { ...M.view }, ptype: ev.pointerType };
-  } else if (ptrs.size === 2) {
+  } else if (ptrs.size === 2 && gesture && gesture.type !== "node") {
     const [a, b] = [...ptrs.values()];
     cancelAnimationFrame(M.viewRaf);
     gesture = { type: "pinch", d0: Math.hypot(a.x - b.x, a.y - b.y) || 1, m0: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, v0: { ...M.view } };
@@ -1234,7 +1301,18 @@ mapSvg.addEventListener("pointerdown", (ev) => {
 mapSvg.addEventListener("pointermove", (ev) => {
   if (!ptrs.has(ev.pointerId) || !gesture) return;
   ptrs.set(ev.pointerId, svgPoint(ev));
-  if (gesture.type === "maybe" || gesture.type === "pan") {
+  if (gesture.type === "node") {
+    const p = ptrs.get(gesture.id);
+    if (!p) return;
+    const dx = p.x - gesture.sx, dy = p.y - gesture.sy;
+    if (!M.dragged) {
+      if (Math.hypot(dx, dy) < 4) return;
+      M.dragged = true;
+      try { mapSvg.setPointerCapture(gesture.id); } catch (e) { /* ignore */ }
+      mapSvg.classList.add("grabbing");
+    }
+    moveNode(gesture.n, gesture.x0 + dx / M.view.k, gesture.y0 + dy / M.view.k);
+  } else if (gesture.type === "maybe" || gesture.type === "pan") {
     const p = ptrs.get(gesture.id);
     if (!p) return;
     const dx = p.x - gesture.sx, dy = p.y - gesture.sy;
@@ -1271,6 +1349,11 @@ function endPointer(ev) {
     gesture = { type: "pan", id, sx: p.x, sy: p.y, v0: { ...M.view } };
     return;
   }
+  if (g && g.type === "node" && (ev.pointerId === g.id || !ptrs.size)) {
+    gesture = null;
+    mapSvg.classList.remove("grabbing");
+    if (M.dragged) saveNode(g.n);
+  }
   if (ptrs.size) return;
   mapSvg.classList.remove("grabbing");
   // двойной тап по пустому месту
@@ -1304,6 +1387,16 @@ mapSvg.addEventListener("keydown", (ev) => {
   }
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
   const step = ev.shiftKey ? 160 : 48;
+  const arrow = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[ev.key];
+  const moved = mapEdit && node && arrow && M.nodes.get(node.dataset.mac);
+  if (moved) {
+    ev.preventDefault();
+    const s = ev.shiftKey ? 40 : 10;
+    moveNode(moved, moved.tx + arrow[0] * s, moved.ty + arrow[1] * s);
+    clearTimeout(M.saveT);
+    M.saveT = setTimeout(() => saveNode(moved), 500);
+    return;
+  }
   const cx = M.W / 2, cy = M.H / 2;
   switch (ev.key) {
     case "+": case "=": zoomAt(1.4, cx, cy, true); break;
@@ -1377,6 +1470,7 @@ function select(mac, opener, opts = {}) {
     if (opts.open) { focusSafe($("detail").querySelector(".detail-close")); return; }   // уже открыто
     closeDetail(); return;
   }
+  if (view !== "map") setView("map");
   const first = !selected;
   if (first || opener) detailOpener = opener || document.activeElement;
   selected = mac;
@@ -1767,12 +1861,13 @@ $("alert-ok").addEventListener("click", async (ev) => {
     toast("Все устройства отмечены как знакомые");
     await refresh(true);
     // баннер вместе с кнопкой скрылся — перевести фокус на список, а не потерять его
-    if ($("alert").hidden) { const s = $("sec-devices"); if (!s.hasAttribute("tabindex")) s.setAttribute("tabindex", "-1"); s.focus(); }
+    if ($("alert").hidden) { const s = $("sec-devices"); if (!s.hasAttribute("tabindex")) s.setAttribute("tabindex", "-1"); (view === "map" ? s : document.querySelector(".views [aria-current]")).focus(); }
   } catch (e) {
     if (e.status !== 401) toast(e.message, "err");
   } finally {
     setBusy(b, false);
   }
 });
+setView(view);
 refresh();
 setInterval(refresh, 3000);

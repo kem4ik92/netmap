@@ -4,6 +4,7 @@
   (в той же таблице usage, со временем = местная полночь). Поэтому итоги за месяц
   и график «7 дней» продолжают работать без изменений.
 - Журнал событий старше EVENTS_DAYS удаляется.
+- Пульс сети (задержка, общий трафик) хранится PULSE_DAYS, тесты скорости — SPEED_DAYS.
 - Устройства, которых не было в сети DEVICE_DAYS, удаляются, если пользователь
   ничего для них не настраивал (отметка «Это моё», имя, иконка, лимит, блокировка, расписание).
 """
@@ -15,6 +16,8 @@ from .db import DB
 HOURLY_DAYS = 90
 EVENTS_DAYS = 90
 DEVICE_DAYS = 90
+PULSE_DAYS = 8      # график «7 дней» с запасом
+SPEED_DAYS = 365
 
 
 def local_midnight(ts: float) -> float:
@@ -58,6 +61,9 @@ def cleanup(db: DB, now: float | None = None) -> dict:
             " AND limit_down IS NULL AND limit_up IS NULL"
             " AND mac NOT IN (SELECT mac FROM schedules)",
             (now - DEVICE_DAYS * 86400,)).rowcount
+        conn.execute("DELETE FROM pulse WHERE ts < ?", (now - PULSE_DAYS * 86400,))
+        conn.execute("DELETE FROM speedtests WHERE ts < ?", (now - SPEED_DAYS * 86400,))
+        conn.execute("DELETE FROM layout WHERE mac NOT IN (SELECT mac FROM devices)")
         conn.commit()
 
     if stats["rolled_rows"] or stats["events"] or stats["devices"]:

@@ -1,4 +1,4 @@
-from .base import Device, Router
+from .base import Device, Router, RouterInfo
 
 
 def make_router(kind: str, **cfg) -> Router:
@@ -11,4 +11,4 @@ def make_router(kind: str, **cfg) -> Router:
     raise ValueError(f"Неизвестный тип роутера: {kind}")
 
 
-__all__ = ["Device", "Router", "make_router"]
+__all__ = ["Device", "Router", "RouterInfo", "make_router"]

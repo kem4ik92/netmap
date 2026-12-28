@@ -9,9 +9,11 @@ from .auth import Auth
 from .collector import Collector
 from .db import DB
 from .envfile import load_env, set_env_value
+from .monitor import Monitor, mock_probe, real_probe
 from .oui import OuiDB
 from .routers import make_router
 from .server import App, serve
+from .speedtest import SpeedTester, run_from_env, run_mock
 
 ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = ROOT / ".env"
@@ -96,7 +98,13 @@ def main():
         logging.info("База производителей не загружена — чтобы видеть производителя устройств, "
                      "выполните: python -m netmap.oui --update")
     collector = Collector(db, router, float(os.environ.get("POLL_SECONDS", 5)), oui=oui)
-    app = App(db, collector, auth, save_pin=make_pin_saver("PANEL_PIN" in from_file), oui=oui)
+    # В тестовом режиме в сеть не выходим: и проверка интернета, и тест скорости — выдуманные
+    mock = kind == "mock"
+    probe = mock_probe() if mock else real_probe(os.environ.get("ROUTER_HOST", "192.168.31.1"))
+    monitor = Monitor(db, probe, traffic=lambda: collector.rate)
+    speed = SpeedTester(db, run_mock if mock else run_from_env)
+    app = App(db, collector, auth, save_pin=make_pin_saver("PANEL_PIN" in from_file), oui=oui,
+              monitor=monitor, speed=speed)
     try:
         httpd = serve(app, a.host, a.port)   # порт занимаем до запуска сбора данных
     except OSError as e:
@@ -105,6 +113,8 @@ def main():
              "Возможно, NetMap уже запущен (например, автозапуском) — откройте панель в браузере,\n"
              "или выберите другой порт: --port 8081\n")
     collector.start()
+    monitor.start()
+    speed.start()
     shown = "127.0.0.1" if a.host in ("0.0.0.0", "") else a.host
     logging.info("NetMap: роутер=%s, панель http://%s:%d, PIN %s  (Ctrl+C — выход)",
                  kind, shown, a.port, "включён" if auth.enabled else "не задан")
@@ -114,6 +124,8 @@ def main():
         pass
     finally:
         collector.stop()
+        monitor.stop()
+        speed.stop()
         httpd.server_close()
 
 

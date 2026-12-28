@@ -40,6 +40,10 @@
   </div>
 </header>
 <div id="summary-row" class="summary-row"></div>
+<nav class="views" aria-label="Разделы">
+  <button type="button" data-view="overview">Обзор</button>
+  <button type="button" data-view="map">Карта<span class="w-long"> и устройства</span></button>
+</nav>
 
 <div id="pin-change" class="dialog-backdrop dialog-scrim" hidden>
   <form id="pin-form" class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="pin-title" autocomplete="off">
@@ -86,6 +90,10 @@
     <span class="banner-icon" aria-hidden="true">⚠</span>
     <span class="banner-text">Нет связи с программой NetMap. Данные на экране могут быть устаревшими. Повторяем каждые 3 с.</span>
   </div>
+  <div id="net-banner" class="banner banner-danger" role="alert" hidden>
+    <span class="banner-icon" aria-hidden="true">⚠</span>
+    <span id="net-banner-text" class="banner-text"></span>
+  </div>
   <div id="alert" class="banner banner-warn" role="status" hidden>
     <span class="banner-icon" aria-hidden="true">⚠</span>
     <span id="alert-text" class="banner-text"></span>
@@ -93,7 +101,58 @@
   </div>
 </div>
 
-<main id="main" class="layout">
+<div id="overview" class="overview" role="region" aria-label="Обзор">
+  <section class="card ov-health" aria-labelledby="h-health">
+    <div class="card-head"><h2 id="h-health">Здоровье сети</h2></div>
+    <div id="ov-health"></div>
+  </section>
+  <section class="card ov-net" aria-labelledby="h-net">
+    <div class="card-head">
+      <h2 id="h-net">Интернет</h2>
+      <div id="ov-range" class="seg" role="radiogroup" aria-label="Период графиков">
+        <button type="button" role="radio" data-range="1">1 час</button>
+        <button type="button" role="radio" data-range="24">24 часа</button>
+        <button type="button" role="radio" data-range="168">7 дней</button>
+      </div>
+    </div>
+    <div id="ov-net" class="ov-stats"></div>
+    <h3 class="ov-sub">Трафик всей сети <span class="ov-legend"><i class="lg-down"></i>загрузка <i class="lg-up"></i>отдача</span></h3>
+    <div id="ov-traffic" class="lc"></div>
+    <h3 class="ov-sub">Задержка</h3>
+    <div id="ov-latency" class="lc"></div>
+  </section>
+  <section class="card ov-speed" aria-labelledby="h-speed">
+    <div class="card-head"><h2 id="h-speed">Скорость интернета</h2><button id="speed-run" type="button" class="btn btn-primary">Проверить</button></div>
+    <div id="ov-speed" class="ov-stats"></div>
+    <div id="ov-speed-note" class="ov-note" role="status"></div>
+    <div id="ov-speed-hist" class="lc"></div>
+    <details id="speed-set" class="ov-details">
+      <summary>Автотест и тревога</summary>
+      <form id="speed-form" autocomplete="off">
+        <div class="field"><label for="sp-every">Проверять самостоятельно</label>
+          <select id="sp-every"><option value="0">Не проверять</option><option value="6">Каждые 6 часов</option><option value="12">Каждые 12 часов</option><option value="24">Раз в сутки</option></select></div>
+        <div class="field"><label for="sp-plan">Скорость по тарифу, Мбит/с</label><input id="sp-plan" type="text" inputmode="decimal" placeholder="например, 100"></div>
+        <div class="field"><label for="sp-pct">Тревога, если скорость ниже, % от тарифа</label><input id="sp-pct" type="text" inputmode="numeric"></div>
+        <p class="ov-note">Каждый тест расходует трафик: на скорости 100 Мбит/с — около 200 МБ.</p>
+        <button type="submit" class="btn btn-secondary">Сохранить</button>
+      </form>
+    </details>
+  </section>
+  <section class="card ov-router" aria-labelledby="h-router">
+    <div class="card-head"><h2 id="h-router">Роутер</h2></div>
+    <div id="ov-router"></div>
+  </section>
+  <section class="card ov-top" aria-labelledby="h-top">
+    <div class="card-head"><h2 id="h-top">Кто сейчас качает</h2></div>
+    <ul id="ov-top" class="ov-list"></ul>
+  </section>
+  <section class="card ov-alerts" aria-labelledby="h-alerts">
+    <div class="card-head"><h2 id="h-alerts">Последние тревоги</h2></div>
+    <ul id="ov-alerts" class="events"></ul>
+  </section>
+</div>
+
+<main id="main" class="layout" hidden>
   <section id="map-card" class="map-card" aria-label="Карта сети">
     <svg id="map" role="group" aria-label="Карта сети" aria-describedby="map-help" tabindex="0"></svg>
     <p id="map-help" class="sr-only">Колёсико или щипок — масштаб, перетаскивание — сдвиг. Клавиши: плюс и минус — масштаб, 0 — вписать, стрелки — сдвиг, Tab — по устройствам, Enter — открыть устройство.</p>
@@ -102,6 +161,8 @@
     </div>
     <div class="map-top float">
       <label class="switch"><input type="checkbox" id="show-offline" class="sw"><span>Показывать офлайн</span></label>
+      <button id="map-edit" type="button" class="btn btn-ghost btn-s" aria-pressed="false">Расставить</button>
+      <button id="map-reset" type="button" class="btn btn-ghost btn-s" hidden>Вернуть как было</button>
     </div>
     <button id="map-full" type="button" class="btn btn-icon float map-full" aria-label="Развернуть карту" aria-pressed="false">
       <svg class="ic-expand" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
@@ -204,5 +265,6 @@
 <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
 
 <script src="/static/app.js"></script>
+<script src="/static/overview.js"></script>
 </body>
 </html>
